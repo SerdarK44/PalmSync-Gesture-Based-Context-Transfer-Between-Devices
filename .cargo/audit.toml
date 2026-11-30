@@ -1,0 +1,9 @@
+[advisories]
+# RUSTSEC-2026-0620 — arithmetic bug in curve25519-dalek's AVX-512 backend
+# (pulled in by spake2 0.4). That backend is compiled only with a NIGHTLY
+# compiler (curve25519-dalek 4.1.3 build.rs sets cfg(nightly); the Avx512
+# backend is behind cfg(all(curve25519_dalek_backend = "simd", nightly))).
+# PalmSync is built with stable Rust (CI: dtolnay/rust-toolchain@stable), so
+# only the serial / AVX2 code runs. Remove this entry once spake2 ships a
+# release on curve25519-dalek >= 5.1.
+ignore = ["RUSTSEC-2026-0620"]

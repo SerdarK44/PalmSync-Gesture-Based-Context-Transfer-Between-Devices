@@ -141,6 +141,14 @@ public class SettingsViewModel : ViewModelBase
             return;
         }
 
+        var passwordChanged = _config.Password != Password.Trim();
+        if (passwordChanged && !Pairing.IsStrongEnough(Password))
+        {
+            MessageBox.Show($"Şifre en az {Pairing.MinPasswordLength} karakter olmalı ve varsayılan şifre olmamalı.", "PalmSync",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
         var needsRestart =
             _config.Role != Role || _config.MasterAddr != MasterAddr.Trim() || _config.MasterPort != masterPort ||
             _config.Password != Password || _config.IpcPort != ipcPort || _config.LogLevel != LogLevel ||
@@ -150,7 +158,7 @@ public class SettingsViewModel : ViewModelBase
         _config.Role = Role;
         _config.MasterAddr = MasterAddr.Trim();
         _config.MasterPort = masterPort;
-        _config.Password = Password;
+        _config.Password = Password.Trim();
         _config.IpcPort = ipcPort;
         _config.LogLevel = LogLevel;
         _config.EnableNotifications = EnableNotifications;
@@ -162,6 +170,9 @@ public class SettingsViewModel : ViewModelBase
             _uiSettings.Theme = IsDarkTheme ? "dark" : "light";
             _uiSettings.UpdateMode = _updateMode;
             UISettingsManager.Save(_uiSettings);
+            // The host password lives (protected) in the UI settings; without
+            // this, the next start would put the old one back.
+            if (passwordChanged && Role == "master") Pairing.SetHostPassword(Password);
         }
         catch (Exception ex)
         {

@@ -256,6 +256,16 @@ const NEVER_LAUNCH: &[&str] = &[
     "diskpart", "bcdedit", "vssadmin", "wmic", "cmstp", "control", "mmc", "dllhost",
     "svchost", "explorer", "applicationframehost", "palmsync-ui", "palmsync-daemon",
     "palmsync-eye",
+    // Other interpreters / runtimes: they run whatever file they are given.
+    "perl", "php", "php-cgi", "phpw", "ruby", "rubyw", "irb", "lua", "luajit", "wlua",
+    "rscript", "r", "rterm", "deno", "bun", "tclsh", "wish", "julia", "groovy", "kotlin",
+    "scala", "dotnet", "csi", "fsi", "csc", "vbc", "jshell", "jrunscript", "autohotkey",
+    "autohotkey32", "autohotkey64", "autohotkeyux", "autohotkeyu32", "autohotkeyu64",
+    "autoit3", "autoit3_x64", "nircmd", "hh", "msdt", "presentationhost", "msxsl",
+    "odbcconf", "mavinject", "ieexec", "infdefaultinstall", "regini", "runas", "psexec",
+    "forfiles", "pcalua", "scriptrunner", "syncappvpublishingserver", "appinstaller",
+    "winget", "git", "ssh", "plink", "esentutl", "expand", "extrac32", "makecab",
+    "certreq", "devenv", "vbscript", "jscript", "start", "sudo",
 ];
 
 /// Windows' own folder only holds system tools; just these may be started.
@@ -281,7 +291,17 @@ const DANGEROUS_EXTENSIONS: &[&str] = &[
     "iso", "img", "vhd", "vhdx", "appx", "appxbundle", "msix", "msixbundle", "diagcab",
     "settingcontent-ms", "library-ms", "search-ms", "searchconnector-ms", "xll", "xlam",
     "ppam", "ade", "adp", "mda", "mdb", "mde", "accde", "website", "xbap", "ocx", "dll",
-    "sys", "drv", "rdp", "theme", "themepack", "desktopthemepack", "ins", "isp", "job",
+    "sys", "drv", "rdp", "theme", "themepack", "deskthemepack", "ins", "isp", "job",
+    // Script / package types other runtimes and installers act on.
+    "pyzw", "pyz", "pyo", "ahk", "au3", "a3x", "jnlp", "wsb", "appinstaller", "msu",
+    "ppkg", "diagcfg", "diagpkg", "msh", "msh1", "msh2", "mshxml", "msh1xml", "msh2xml",
+    "shb", "shs", "cdxml", "pssc", "psrc", "vbp", "vsto", "vsix", "ica", "mht", "mhtml",
+    "webloc", "cer", "crt", "der", "p7b", "p7c", "pfx", "p12", "sln", "csproj", "vbproj",
+    "vcxproj", "fsproj", "proj", "props", "targets", "lua", "tcl", "r", "xnk", "mof", "plg",
+    // Access databases and Office types that carry macros / live data links.
+    "accdb", "accdr", "accda", "accdt", "accdu", "mdt", "mdw", "maf", "mam", "maq", "mar",
+    "mat", "mav", "maw", "docm", "dotm", "xlsm", "xltm", "xlsb", "xla", "xlm", "xlw",
+    "pptm", "potm", "ppsm", "sldm", "slk", "iqy", "dqy", "rqy", "oqy", "one", "onepkg",
 ];
 
 pub fn is_dangerous_extension(ext: &str) -> bool {
@@ -316,9 +336,13 @@ pub fn to_portable_with(path: &str, env: &dyn Fn(&str) -> Option<String>) -> Str
     for var in PORTABLE_VARS {
         if let Some(value) = env(var) {
             let value = value.trim_end_matches('\\');
-            if path.len() > value.len()
-                && path[..value.len()].eq_ignore_ascii_case(value)
-                && path.as_bytes()[value.len()] == b'\\'
+            // `get` instead of slicing: a user name like "Şeyma" puts a
+            // multi-byte character where the prefix ends, and slicing a
+            // &str there panics.
+            if path
+                .get(..value.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(value))
+                && path.as_bytes().get(value.len()) == Some(&b'\\')
             {
                 return format!("%{}%{}", var, &path[value.len()..]);
             }
@@ -350,18 +374,83 @@ pub fn from_portable_with(path: &str, env: &dyn Fn(&str) -> Option<String>) -> O
     Some(PathBuf::from(path))
 }
 
+/// Folders a program path sent by the other computer may point into. Only
+/// install locations: never the user's documents, desktop or downloads —
+/// and so never a file the other computer itself sent here.
+const PROGRAM_HINT_VARS: &[&str] = &[
+    "LOCALAPPDATA",
+    "APPDATA",
+    "ProgramFiles(x86)",
+    "ProgramFiles",
+    "ProgramData",
+    "WINDIR",
+];
+
+/// A program path received from the other computer, resolved on THIS
+/// machine. Only the portable `%VAR%\...` form under an install folder is
+/// accepted; a raw absolute path (`D:\x\tool.exe`, `\\host\share\x.exe`)
+/// from the network is ignored.
+pub fn program_hint(path: &str) -> Option<PathBuf> {
+    program_hint_with(path, &env_var)
+}
+
+pub fn program_hint_with(path: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let rest = path.strip_prefix('%')?;
+    let var = &rest[..rest.find('%')?];
+    if !PROGRAM_HINT_VARS.iter().any(|v| v.eq_ignore_ascii_case(var)) {
+        return None;
+    }
+    from_portable_with(path, env).filter(|p| is_local_disk_path(p))
+}
+
+/// `C:\...` on a local drive letter. Network shares (`\\host\x`, `//host/x`,
+/// WebDAV), device paths (`\\?\`, `\\.\`) and relative paths are not:
+/// merely looking at a network path makes Windows send the user's
+/// credentials (NTLM) to that host.
+pub fn is_local_disk_path(p: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let s = p.to_string_lossy();
+    if s.starts_with(r"\\") || s.starts_with("//") || s.starts_with(r"\/") || s.starts_with(r"/\") {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.contains("davwwwroot") || lower.contains("@ssl") {
+        return false;
+    }
+    if cfg!(windows) {
+        let mut comps = p.components();
+        matches!(
+            comps.next(),
+            Some(Component::Prefix(pre)) if matches!(pre.kind(), Prefix::Disk(_))
+        ) && matches!(comps.next(), Some(Component::RootDir))
+    } else {
+        p.is_absolute()
+    }
+}
+
+fn under(path: &Path, folder: &str) -> bool {
+    let folder = folder.trim_end_matches(['\\', '/']);
+    !folder.is_empty()
+        && PathBuf::from(path.to_string_lossy().to_lowercase())
+            .starts_with(PathBuf::from(folder.to_lowercase()))
+}
+
 /// A program file may be started only from a normal local location: not a
 /// network share, and inside the Windows folder only a few known tools.
 pub fn location_allowed(exe: &Path, windir: Option<&str>) -> bool {
     let s = exe.to_string_lossy();
     // Store apps (Windows 11 Notepad, Photos...) cannot be started by their
     // WindowsApps path; their classic stub (System32\notepad.exe) is used.
-    if s.starts_with(r"\\") || s.contains("..") || s.to_ascii_lowercase().contains(r"\windowsapps\") {
+    if !is_local_disk_path(exe) || s.contains("..") || s.to_ascii_lowercase().contains(r"\windowsapps\") {
         return false;
     }
+    windows_dir_ok(exe, windir)
+}
+
+/// Inside the Windows folder only the few tools in [`WINDOWS_DIR_ALLOWED`].
+fn windows_dir_ok(exe: &Path, windir: Option<&str>) -> bool {
     if let Some(win) = windir {
-        let win = win.trim_end_matches('\\');
-        if s.len() > win.len() && s[..win.len()].eq_ignore_ascii_case(win) {
+        if under(exe, win) {
             let stem = exe
                 .file_stem()
                 .map(|n| n.to_string_lossy().to_ascii_lowercase())
@@ -370,6 +459,20 @@ pub fn location_allowed(exe: &Path, windir: Option<&str>) -> bool {
         }
     }
     true
+}
+
+/// May a received file be handed to this program (the file type's default
+/// program here)? Like [`location_allowed`], but Store apps (Photos, Media
+/// Player, Windows 11 Notepad) are fine: Windows opens them, not PalmSync.
+pub fn default_program_allowed(exe: &Path, windir: Option<&str>) -> bool {
+    let stem = exe
+        .file_stem()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    may_launch(&stem)
+        && is_local_disk_path(exe)
+        && !exe.to_string_lossy().contains("..")
+        && windows_dir_ok(exe, windir)
 }
 
 // ── Display names ──────────────────────────────────────────────────────────
@@ -406,6 +509,11 @@ pub trait Installed {
     /// best first, as (display name, shell class to open the file with).
     /// Shells, script hosts and installers are already filtered out.
     fn handlers(&self, ext: &str) -> Vec<(String, String)>;
+    /// Has THIS machine registered `process` for files of type `ext` (as
+    /// the default program or in the "Open with" list)? The other computer
+    /// only names a program; it is handed a file only when this machine
+    /// itself says that program opens that file type.
+    fn registered_for(&self, process: &str, ext: &str) -> bool;
 }
 
 #[derive(Debug, PartialEq)]
@@ -444,17 +552,26 @@ fn editor_plan(sys: &dyn Installed) -> Option<FilePlan> {
 pub fn plan_file(src: &AppContext, ext: &str, is_text: bool, sys: &dyn Installed) -> FilePlan {
     let dangerous = is_dangerous_extension(ext);
     let src_profile = profile_for(&src.process);
-    // A newer sender may know editors this catalog doesn't.
-    let src_is_editor = src_profile.map(|p| p.kind == Kind::Editor).unwrap_or(false)
-        || Kind::parse(&src.kind) == Some(Kind::Editor);
+    let src_known_editor = src_profile.map(|p| p.kind == Kind::Editor).unwrap_or(false);
+    // A newer sender may know editors this catalog doesn't. That claim only
+    // steers the file towards OUR editors; it never makes the named program
+    // trusted (an "editor" called perl would run the file).
+    let src_is_editor = src_known_editor || Kind::parse(&src.kind) == Some(Kind::Editor);
 
-    // 1. The same application.
+    // 1. The same application — when it is one PalmSync knows, or one this
+    //    machine registered for the file type. Files that run code go only
+    //    to a known editor.
+    let same_app_trusted = if dangerous {
+        src_known_editor
+    } else {
+        src_profile.is_some() || sys.registered_for(&src.process, ext)
+    };
     if may_launch(&src.process) {
         if src.process.eq_ignore_ascii_case("code") {
             if let Some(cli) = sys.code_cli() {
                 return FilePlan::VsCode { cli, same_app: true };
             }
-        } else if !dangerous || src_is_editor {
+        } else if same_app_trusted {
             if let Some(exe) = sys.find(&src.process, &src.exe_path) {
                 return FilePlan::App {
                     exe,
@@ -469,6 +586,11 @@ pub fn plan_file(src: &AppContext, ext: &str, is_text: bool, sys: &dyn Installed
     //    land in a browser), and files that run code are only safe there.
     //    Snapshots from versions before 1.0 carry no app: they only ever
     //    came from VS Code.
+    //    A binary that runs code (.exe, .msi, .docm...) is useless as text:
+    //    it is only saved and shown in Explorer.
+    if dangerous && !is_text {
+        return FilePlan::Reveal;
+    }
     let legacy_editor = src.process.is_empty() && is_text;
     let editor_first = src_is_editor || dangerous || legacy_editor;
     if editor_first {
@@ -686,6 +808,8 @@ mod tests {
         code: bool,
         assoc: HashMap<&'static str, &'static str>,
         handlers: HashMap<&'static str, (&'static str, &'static str)>,
+        /// (process, ext) pairs this machine registered.
+        registered: Vec<(&'static str, &'static str)>,
     }
 
     impl Fake {
@@ -705,6 +829,7 @@ mod tests {
                 handlers: [("psd", ("GIMP", "GIMP.psd")), ("ora", ("Krita", "Krita.ora"))]
                     .into_iter()
                     .collect(),
+                registered: vec![("typora", "md"), ("photoshop", "psd")],
             }
         }
     }
@@ -728,6 +853,98 @@ mod tests {
                 .map(|(n, c)| vec![(n.to_string(), c.to_string())])
                 .unwrap_or_default()
         }
+        fn registered_for(&self, process: &str, ext: &str) -> bool {
+            self.registered.contains(&(process, ext))
+        }
+    }
+
+    #[test]
+    fn unknown_program_gets_a_file_only_if_registered_here() {
+        // Typora is installed and registered for .md here: same app.
+        let sys = Fake::new(&[("typora", r"C:\Typora\Typora.exe"), ("perl", r"C:\Perl\perl.exe")], false);
+        assert!(matches!(
+            plan_file(&app("typora", "other"), "md", true, &sys),
+            FilePlan::App { same_app: true, .. }
+        ));
+        // An installed program NOT registered for the type is not handed
+        // the file, whatever the other computer claims it is.
+        let mut fake_editor = app("someide", "editor");
+        fake_editor.exe_path = r"%ProgramFiles%\SomeIde\someide.exe".into();
+        let sys = Fake::new(&[("someide", r"C:\SomeIde\someide.exe"), NOTEPAD], false);
+        assert!(matches!(
+            plan_file(&fake_editor, "txt", true, &sys),
+            FilePlan::App { ref name, same_app: false, .. } if name == "Not Defteri"
+        ));
+        // A script never reaches an unknown "editor".
+        let sys = Fake::new(&[("someide", r"C:\SomeIde\someide.exe"), NOTEPAD], false);
+        assert!(matches!(
+            plan_file(&app("someide", "editor"), "ps1", true, &sys),
+            FilePlan::App { ref name, .. } if name == "Not Defteri"
+        ));
+        // Interpreters are never launched at all.
+        for p in ["perl", "php", "ruby", "AutoHotkey64", "deno", "msdt", "hh"] {
+            assert!(!may_launch(p), "{}", p);
+        }
+    }
+
+    #[test]
+    fn binary_files_that_run_code_are_only_revealed() {
+        let sys = Fake::new(&[NOTEPAD, ("winword", r"C:\Office\WINWORD.EXE")], true);
+        for ext in ["exe", "msi", "docm", "xlsm", "one", "iqy", "deskthemepack"] {
+            assert_eq!(
+                plan_file(&app("winword", "document"), ext, false, &sys),
+                FilePlan::Reveal,
+                "{}",
+                ext
+            );
+        }
+    }
+
+    #[test]
+    fn network_and_relative_paths_are_not_local() {
+        for p in [
+            r"\\attacker\share\x.exe",
+            "//attacker/share/x.exe",
+            r"\\attacker@SSL\DavWWWRoot\x",
+            r"\\?\C:\x.exe",
+            r"\\.\C:\x.exe",
+            r"x\y.exe",
+            r"C:x.exe",
+        ] {
+            assert!(!is_local_disk_path(Path::new(p)), "{}", p);
+            assert!(!location_allowed(Path::new(p), Some(r"C:\Windows")), "{}", p);
+        }
+        assert!(is_local_disk_path(Path::new(r"C:\Program Files\App\app.exe")));
+        assert!(is_local_disk_path(Path::new("C:/Program Files/App/app.exe")));
+        // Forward slashes do not sneak past the Windows-folder rule.
+        assert!(!location_allowed(Path::new("C:/Windows/System32/certutil.exe"), Some(r"C:\Windows")));
+        assert!(!location_allowed(Path::new(r"c:\windows\system32\certutil.exe"), Some(r"C:\WINDOWS")));
+    }
+
+    #[test]
+    fn program_hints_only_point_into_install_folders() {
+        let env = |v: &str| match v {
+            "LOCALAPPDATA" => Some(r"C:\Users\şeyma\AppData\Local".to_string()),
+            "USERPROFILE" => Some(r"C:\Users\şeyma".to_string()),
+            "ProgramFiles" => Some(r"C:\Program Files".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            program_hint_with(r"%LOCALAPPDATA%\Discord\app.exe", &env).unwrap(),
+            PathBuf::from(r"C:\Users\şeyma\AppData\Local\Discord\app.exe")
+        );
+        // Raw paths and the user's own folders are ignored.
+        assert!(program_hint_with(r"D:\Tools\tool.exe", &env).is_none());
+        assert!(program_hint_with(r"\\host\share\tool.exe", &env).is_none());
+        assert!(program_hint_with(r"%USERPROFILE%\Documents\PalmSync\Gelen Dosyalar\x.exe", &env).is_none());
+    }
+
+    #[test]
+    fn non_ascii_user_names_do_not_panic() {
+        // "C:\WINDOWS" is 10 bytes; byte 10 falls inside "Ş" here.
+        let env = |v: &str| (v == "WINDIR").then(|| r"C:\WINDOWS".to_string());
+        assert_eq!(to_portable_with(r"C:\Users\Ş\x.exe", &env), r"C:\Users\Ş\x.exe");
+        assert!(location_allowed(Path::new(r"C:\Users\Ş\x.exe"), Some(r"C:\WINDOWS")));
     }
 
     #[test]

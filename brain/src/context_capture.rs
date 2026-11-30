@@ -98,7 +98,31 @@ pub fn capture_context(node_id: &str) -> anyhow::Result<StateSnapshot> {
             if fg.process.is_empty() { "desktop" } else { &fg.process }
         ));
     }
+    drop_non_local_paths(&mut snap);
     Ok(snap)
+}
+
+/// The receiver accepts only local paths (a network path would make it
+/// contact that host). A project on a network share still travels — its
+/// file contents and name do — just without the path hint.
+fn drop_non_local_paths(snap: &mut StateSnapshot) {
+    use palmsync_shared::validation::Validator;
+    for p in [
+        &mut snap.project_path,
+        &mut snap.app.exe_path,
+        &mut snap.app.document_path,
+        &mut snap.app.folder_path,
+    ] {
+        if !p.is_empty() && Validator::validate_local_path(p).is_err() {
+            log::debug!("Not sending non-local path {}", p);
+            p.clear();
+        }
+    }
+    snap.browser_url = Validator::normalize_url(&snap.browser_url);
+    if !snap.browser_url.is_empty() && Validator::validate_url(&snap.browser_url).is_err() {
+        log::debug!("Not sending page address the receiver would reject");
+        snap.browser_url.clear();
+    }
 }
 
 /// One-line description for logs and notifications.

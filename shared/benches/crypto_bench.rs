@@ -1,7 +1,7 @@
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 
 use palmsync_shared::auth::AuthManager;
-use palmsync_shared::crypto::{compute_password_hash, CryptoManager};
+use palmsync_shared::crypto::{paired_keys, Pake, Role};
 use palmsync_shared::{RpcMessage, StateSnapshot};
 
 fn snapshot() -> StateSnapshot {
@@ -20,7 +20,9 @@ fn snapshot() -> StateSnapshot {
 }
 
 fn bench_crypto(c: &mut Criterion) {
-    let cm = CryptoManager::new("bench_password");
+    let (slave, master) = paired_keys("bench_password", "bench_password").unwrap();
+    let (mut cm, _) = slave.into_channel();
+    let (_, _) = master.into_channel();
     let payload_small = b"small gesture packet payload".to_vec();
     let payload_4k = vec![0u8; 4096];
     let payload_1m = vec![0u8; 1024 * 1024];
@@ -37,13 +39,13 @@ fn bench_crypto(c: &mut Criterion) {
         b.iter(|| cm.encrypt(black_box(&payload_1m)).unwrap())
     });
 
-    let sealed = cm.encrypt(&payload_4k).unwrap();
-    c.bench_function("aes256gcm_decrypt_4kb", |b| {
-        b.iter(|| cm.decrypt(black_box(&sealed)).unwrap())
-    });
-
-    c.bench_function("sha256_password_hash", |b| {
-        b.iter(|| compute_password_hash(black_box("bench_password")))
+    c.bench_function("spake2_handshake_both_sides", |b| {
+        b.iter(|| {
+            let s = Pake::start(Role::Slave, black_box("bench_password"));
+            let m = Pake::start(Role::Master, black_box("bench_password"));
+            let (sm, mm) = (s.message.clone(), m.message.clone());
+            (s.finish(&mm).unwrap(), m.finish(&sm).unwrap())
+        })
     });
 }
 
@@ -80,16 +82,22 @@ fn bench_serialization(c: &mut Criterion) {
 
 fn bench_full_seal_pipeline(c: &mut Criterion) {
     // The realistic hot path: serialize snapshot -> seal -> open -> parse
-    let cm = CryptoManager::new("bench_password");
     let msg = RpcMessage::Grab(snapshot());
 
     c.bench_function("full_seal_open_roundtrip", |b| {
-        b.iter(|| {
+        b.iter_batched(
+            || {
+                let (s, m) = paired_keys("bench_password", "bench_password").unwrap();
+                (s.into_channel().0, m.into_channel().1)
+            },
+            |(mut sealer, mut opener)| {
             let json = serde_json::to_string(black_box(&msg)).unwrap();
-            let sealed = cm.seal(&json).unwrap();
-            let opened = cm.open(&sealed).unwrap();
+            let sealed = sealer.seal(&json).unwrap();
+            let opened = opener.open(&sealed).unwrap();
             serde_json::from_str::<RpcMessage>(&opened).unwrap()
-        })
+            },
+            criterion::BatchSize::SmallInput,
+        )
     });
 }
 

@@ -207,9 +207,17 @@ async fn reg_004_large_clipboard_through_e2ee() {
     snap.clipboard_content = big.clone();
     slave.send_grab(snap).unwrap();
 
-    tokio::time::sleep(Duration::from_millis(1000)).await;
-    let state = master.get_state().unwrap();
-    assert_eq!(state.clipboard_content.len(), big.len());
+    // Sealing + hex + parsing 1 MB in a debug build, with the other tests
+    // running in parallel, can take a while: wait for it rather than guess.
+    let mut state = None;
+    for _ in 0..100 {
+        state = master.get_state();
+        if state.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(state.unwrap().clipboard_content.len(), big.len());
 }
 
 /// REG-005: Empty clipboard is valid (grab with nothing copied).
@@ -269,6 +277,25 @@ async fn reg_008_short_node_id_does_not_panic() {
     tokio::time::sleep(Duration::from_millis(150)).await;
 
     let slave = SlaveNode::new("127.0.0.1", 29309, "reg_pass");
+    slave.connect().await.unwrap();
+    slave.send_grab(base_snapshot()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(master.get_state().is_some());
+}
+
+/// REG-012: The joining UI probes the host with a bare TCP connect that is
+/// closed at once. The host used to log that as an ERROR, and a silent client
+/// could hold a connection task forever. Probes must leave the host serving.
+#[tokio::test]
+async fn reg_012_reachability_probe_leaves_host_serving() {
+    let master = start_master(29313).await;
+    for _ in 0..3 {
+        let probe = tokio::net::TcpStream::connect("127.0.0.1:29313").await.unwrap();
+        drop(probe);
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let slave = SlaveNode::new("127.0.0.1", 29313, "reg_pass");
     slave.connect().await.unwrap();
     slave.send_grab(base_snapshot()).unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;

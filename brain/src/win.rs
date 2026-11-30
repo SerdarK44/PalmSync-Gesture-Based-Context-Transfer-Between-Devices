@@ -135,6 +135,45 @@ mod imp {
         Ok(())
     }
 
+    fn assoc_query(flags: u32, what: u32, key: &str) -> Option<String> {
+        let key = wide(key);
+        let verb = wide("open");
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let hr = unsafe {
+            AssocQueryStringW(flags, what, key.as_ptr(), verb.as_ptr(), buf.as_mut_ptr(), &mut len)
+        };
+        if hr != 0 || len <= 1 {
+            return None;
+        }
+        let s = String::from_utf16_lossy(&buf[..(len as usize).saturating_sub(1)]);
+        let s = s.trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+
+    const ASSOCF_INIT_IGNOREUNKNOWN: u32 = 0x400;
+    const ASSOCSTR_EXECUTABLE: u32 = 2;
+
+    fn assoc_key(ext_or_scheme: &str) -> String {
+        if ext_or_scheme.contains(':') || ext_or_scheme == "https" || ext_or_scheme == "http" {
+            ext_or_scheme.to_string()
+        } else {
+            format!(".{}", ext_or_scheme)
+        }
+    }
+
+    /// The program file behind the default "open" for `ext` / a URL scheme,
+    /// when Windows can name one (Store apps may have none).
+    pub fn association_executable(ext_or_scheme: &str) -> Option<std::path::PathBuf> {
+        assoc_query(ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_EXECUTABLE, &assoc_key(ext_or_scheme))
+            .map(std::path::PathBuf::from)
+    }
+
+    /// The program file behind a ProgID / `Applications\x.exe` class.
+    pub fn class_executable(class: &str) -> Option<std::path::PathBuf> {
+        assoc_query(0, ASSOCSTR_EXECUTABLE, class).map(std::path::PathBuf::from)
+    }
+
     /// Friendly name of the program Windows uses for `ext` (`docx`) or a
     /// URL scheme (`https`); None when nothing is registered.
     pub fn association(ext_or_scheme: &str) -> Option<String> {
@@ -458,6 +497,12 @@ mod imp_stub {
     }
     pub fn shell_open_with_class(_file: &str, _class: &str) -> anyhow::Result<()> {
         anyhow::bail!("not supported on this platform")
+    }
+    pub fn association_executable(_ext: &str) -> Option<std::path::PathBuf> {
+        None
+    }
+    pub fn class_executable(_class: &str) -> Option<std::path::PathBuf> {
+        None
     }
     pub fn class_display_name(_class: &str) -> Option<String> {
         None

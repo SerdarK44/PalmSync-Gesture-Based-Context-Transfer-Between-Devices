@@ -8,7 +8,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message;
 
 use palmsync_shared::audit;
-use palmsync_shared::crypto::{compute_password_hash, CryptoManager};
+use palmsync_shared::crypto::{Pake, Role, PROTOCOL_VERSION};
 use palmsync_shared::validation::Validator;
 use palmsync_shared::{DeviceReport, RpcMessage, StateSnapshot};
 
@@ -38,13 +38,17 @@ pub const SLAVE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 #[derive(Clone)]
 struct SlaveEntry {
     tx: tokio::sync::mpsc::UnboundedSender<String>,
+    /// Which connection owns this entry: a node that reconnects replaces its
+    /// old entry, and the old connection's cleanup must not remove the new one.
+    conn: u64,
 }
+
+static NEXT_CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[derive(Clone)]
 pub struct MasterNode {
     node_id: String,
-    password_hash: String,
-    crypto: Arc<CryptoManager>,
+    password: Arc<str>,
     slaves: Arc<Mutex<HashMap<String, SlaveEntry>>>,
     state: Arc<Mutex<Option<StateSnapshot>>>,
     listen_addr: String,
@@ -72,8 +76,7 @@ impl MasterNode {
     ) -> Self {
         Self {
             node_id: uuid::Uuid::new_v4().to_string(),
-            password_hash: compute_password_hash(password),
-            crypto: Arc::new(CryptoManager::new(password)),
+            password: Arc::from(password),
             slaves: Arc::new(Mutex::new(HashMap::new())),
             state: Arc::new(Mutex::new(None)),
             listen_addr: listen_addr.to_string(),
@@ -99,7 +102,7 @@ impl MasterNode {
     }
 
     pub async fn start(&self) -> anyhow::Result<()> {
-        let listener = TcpListener::bind(&self.listen_addr).await?;
+        let listener = self.bind_with_retry().await?;
         log::info!(
             "Master {} listening on {}",
             palmsync_shared::short(&self.node_id, 8),
@@ -107,7 +110,16 @@ impl MasterNode {
         );
 
         loop {
-            let (stream, addr) = listener.accept().await?;
+            // A failed accept (connection reset before accept, out of
+            // handles...) concerns one client only — never stop hosting.
+            let (stream, addr) = match listener.accept().await {
+                Ok(conn) => conn,
+                Err(e) => {
+                    log::warn!("Accept failed: {} — still listening", e);
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    continue;
+                }
+            };
 
             // Per-IP connection rate limiting (DoS protection)
             if let Err(e) = self.conn_limiter.check(&addr.ip().to_string()) {
@@ -127,76 +139,131 @@ impl MasterNode {
         }
     }
 
+    /// The port can stay taken for a moment after a previous daemon was
+    /// killed (UI restart, update), so retry briefly before giving up.
+    async fn bind_with_retry(&self) -> anyhow::Result<TcpListener> {
+        let mut attempt = 0;
+        loop {
+            match TcpListener::bind(&self.listen_addr).await {
+                Ok(listener) => return Ok(listener),
+                Err(e) if attempt < 10 => {
+                    attempt += 1;
+                    log::warn!("Cannot bind {} yet: {} — retrying", self.listen_addr, e);
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
     async fn handle_connection(&self, stream: TcpStream, addr: SocketAddr) -> anyhow::Result<()> {
-        let ws_stream = tokio_tungstenite::accept_async(stream).await?;
+        // Bounded so a client that connects and sends nothing can't pin a task,
+        // and capped so nobody can make us buffer more than one snapshot.
+        let ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+            max_message_size: Some(MAX_PAYLOAD_SIZE),
+            max_frame_size: Some(MAX_PAYLOAD_SIZE),
+            ..Default::default()
+        };
+        let upgrade = tokio::time::timeout(
+            handshake::STEP_TIMEOUT,
+            tokio_tungstenite::accept_async_with_config(stream, Some(ws_config)),
+        )
+        .await;
+        let ws_stream = match upgrade {
+            Ok(Ok(ws)) => ws,
+            Ok(Err(e)) => {
+                // The joining UI's reachability probe connects and closes
+                // right away — not an error worth showing on the host.
+                log::debug!("Connection {} closed before WebSocket handshake: {}", addr, e);
+                return Ok(());
+            }
+            Err(_) => {
+                audit::log_security("handshake_timeout", &addr.to_string());
+                return Ok(());
+            }
+        };
         let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
-        // ── Challenge-response handshake (all plaintext, no reusable secret) ──
+        // ── SPAKE2 handshake (see handshake.rs) ──
+        // Every step is bounded in time and size: before authentication
+        // nobody gets to hold a task or a large buffer.
 
-        // Step 1: receive HandshakeInit
-        let first = ws_rx
-            .next()
-            .await
-            .ok_or_else(|| anyhow::anyhow!("connection closed before handshake"))??;
-
-        let init = match first {
-            Message::Text(txt) => {
-                if txt.len() > MAX_PAYLOAD_SIZE {
-                    audit::log_security("oversized_handshake", &addr.to_string());
-                    return Ok(());
-                }
-                match rpc::parse_message(&txt)? {
-                    RpcMessage::HandshakeInit(init) => init,
-                    _ => {
-                        let err = rpc::make_error(401, "expected HandshakeInit");
-                        ws_tx.send(Message::Text(err)).await?;
-                        return Ok(());
-                    }
-                }
+        // Step 1: HandshakeInit with the joiner's SPAKE2 message
+        let Some(first) = handshake_text(&mut ws_rx).await else {
+            audit::log_security("handshake_timeout", &addr.to_string());
+            return Ok(());
+        };
+        let init = match rpc::parse_message(&first) {
+            Ok(RpcMessage::HandshakeInit(init)) => init,
+            _ => {
+                let err = rpc::make_error(401, "expected HandshakeInit");
+                ws_tx.send(Message::Text(err)).await?;
+                return Ok(());
             }
-            _ => return Ok(()),
         };
 
         if Validator::validate_node_id(&init.node_id).is_err() {
             audit::log_security("invalid_node_id", &addr.to_string());
             return Ok(());
         }
+        if init.protocol != PROTOCOL_VERSION || init.pake.is_empty() {
+            log::warn!(
+                "Connection {} uses PalmSync {} (handshake {}), this computer needs handshake {}",
+                addr,
+                init.version,
+                init.protocol,
+                PROTOCOL_VERSION
+            );
+            let err = rpc::make_error(426, handshake::OLD_VERSION_MESSAGE);
+            ws_tx.send(Message::Text(err)).await?;
+            return Ok(());
+        }
 
-        // Step 2: send a fresh challenge nonce
-        let nonce = handshake::generate_nonce();
+        // Step 2: our SPAKE2 message + proof that we know the password
+        let pake = Pake::start(Role::Master, &self.password);
+        let our_message = pake.message.clone();
+        let keys = match pake.finish(&init.pake) {
+            Ok(k) => k,
+            Err(_) => {
+                audit::log_auth(&init.node_id, &addr.to_string(), false);
+                return Ok(());
+            }
+        };
         ws_tx
             .send(Message::Text(handshake::wrap_challenge(
-                &nonce,
                 &self.node_id,
+                &our_message,
+                &keys.my_confirmation(),
             )))
             .await?;
 
-        // Step 3: receive the proof (bounded wait — no half-open sockets)
-        let proof_msg =
-            match tokio::time::timeout(std::time::Duration::from_secs(10), ws_rx.next()).await {
-                Ok(Some(Ok(Message::Text(txt)))) if txt.len() <= MAX_PAYLOAD_SIZE => {
-                    match rpc::parse_message(&txt)? {
-                        RpcMessage::HandshakeProof(p) => p,
-                        _ => {
-                            audit::log_auth(&init.node_id, &addr.to_string(), false);
-                            return Ok(());
-                        }
-                    }
-                }
-                _ => {
-                    audit::log_security("handshake_timeout", &addr.to_string());
-                    return Ok(());
-                }
-            };
+        // Step 3: the joiner's proof
+        let proof_msg = match handshake_text(&mut ws_rx).await.map(|t| rpc::parse_message(&t)) {
+            Some(Ok(RpcMessage::HandshakeProof(p))) => p,
+            Some(_) => {
+                audit::log_auth(&init.node_id, &addr.to_string(), false);
+                return Ok(());
+            }
+            None => {
+                // The joiner saw that we did not prove ITS password (it has
+                // another one) and hung up, or it timed out.
+                audit::log_auth(&init.node_id, &addr.to_string(), false);
+                log::warn!(
+                    "Rejected handshake from {} ({}): not completed (wrong password?)",
+                    init.node_id,
+                    addr
+                );
+                return Ok(());
+            }
+        };
 
         // Step 4: verify and answer
-        let accepted = proof_msg.node_id == init.node_id
-            && handshake::verify_proof(&proof_msg.proof, &self.password_hash, &nonce);
+        let accepted = proof_msg.node_id == init.node_id && keys.verify_peer(&proof_msg.proof);
 
         let msg = if accepted {
             format!("Welcome node {}", init.node_id)
         } else {
-            "Authentication failed: invalid proof".to_string()
+            handshake::AUTH_FAILED_MESSAGE.to_string()
         };
         ws_tx
             .send(Message::Text(handshake::make_result(
@@ -219,14 +286,16 @@ impl MasterNode {
             palmsync_shared::short(&slave_node_id, 8),
             addr
         );
+        let (mut sealer, mut opener) = keys.into_channel();
 
         // Channel for sending messages back to this slave.
         // Payloads are plaintext JSON here; sealed just before the wire.
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let conn = NEXT_CONN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         self.slaves
             .lock()
-            .insert(slave_node_id.clone(), SlaveEntry { tx });
+            .insert(slave_node_id.clone(), SlaveEntry { tx, conn });
 
         self.broadcast_except(
             &slave_node_id,
@@ -236,10 +305,9 @@ impl MasterNode {
         );
 
         // Outbound: seal each message with AES-256-GCM before sending
-        let crypto_out = self.crypto.clone();
         let fwd_task = tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
-                let sealed = match crypto_out.seal(&msg) {
+                let sealed = match sealer.seal(&msg) {
                     Ok(s) => s,
                     Err(e) => {
                         log::error!("Outbound seal failed: {}", e);
@@ -288,19 +356,22 @@ impl MasterNode {
                     }
 
                     let txt_str: &str = &txt;
-                    match self.crypto.open(txt_str) {
+                    match opener.open(txt_str) {
                         Ok(plain) => {
                             if let Ok(rpc_msg) = rpc::parse_message(&plain) {
                                 self.handle_rpc(&slave_node_id, rpc_msg);
                             }
                         }
                         Err(e) => {
+                            // Replayed, reordered or forged: the stream can
+                            // no longer be trusted — end the connection.
                             audit::log_security("decrypt_failed", &slave_node_id);
                             log::warn!(
-                                "Undecryptable message from {}: {}",
+                                "Undecryptable message from {}: {} — closing",
                                 palmsync_shared::short(&slave_node_id, 8),
                                 e
                             );
+                            break;
                         }
                     }
                 }
@@ -311,7 +382,12 @@ impl MasterNode {
 
         // Cleanup
         fwd_task.abort();
-        self.slaves.lock().remove(&slave_node_id);
+        {
+            let mut slaves = self.slaves.lock();
+            if slaves.get(&slave_node_id).is_some_and(|e| e.conn == conn) {
+                slaves.remove(&slave_node_id);
+            }
+        }
         log::info!(
             "Slave {} disconnected",
             palmsync_shared::short(&slave_node_id, 8)
@@ -384,5 +460,16 @@ impl MasterNode {
                 let _ = entry.tx.send(msg.to_string());
             }
         }
+    }
+}
+
+/// Next handshake message: text, small, and within the step timeout.
+async fn handshake_text<S>(rx: &mut S) -> Option<String>
+where
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    match tokio::time::timeout(handshake::STEP_TIMEOUT, rx.next()).await {
+        Ok(Some(Ok(Message::Text(t)))) if t.len() <= handshake::MAX_HANDSHAKE_MESSAGE => Some(t.to_string()),
+        _ => None,
     }
 }

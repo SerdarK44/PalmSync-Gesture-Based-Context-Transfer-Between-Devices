@@ -43,7 +43,7 @@ public static class FirewallHelper
 
         var args =
             $"advfirewall firewall add rule name=\"{RuleName}\" dir=in action=allow " +
-            $"program=\"{daemonPath}\" enable=yes profile=any";
+            $"program=\"{daemonPath}\" enable=yes profile=any remoteip=localsubnet";
 
         try
         {

@@ -81,7 +81,8 @@ Filename: "powershell.exe"; \
     Flags: runhidden waituntilterminated
 
 ; Open the firewall for the host listener (only matters on the machine that hosts).
-; Program rule is the most reliable; port rule is a belt-and-suspenders backup.
+; Only the PalmSync daemon, only from the local subnet. Older versions also
+; added a program-less "PalmSync (port)" rule; it is removed here on upgrade.
 Filename: "netsh"; \
     Parameters: "advfirewall firewall delete rule name=""PalmSync"""; \
     Flags: runhidden waituntilterminated
@@ -89,10 +90,7 @@ Filename: "netsh"; \
     Parameters: "advfirewall firewall delete rule name=""PalmSync (port)"""; \
     Flags: runhidden waituntilterminated
 Filename: "netsh"; \
-    Parameters: "advfirewall firewall add rule name=""PalmSync"" dir=in action=allow program=""{app}\palmsync-daemon.exe"" enable=yes profile=any"; \
-    Flags: runhidden waituntilterminated
-Filename: "netsh"; \
-    Parameters: "advfirewall firewall add rule name=""PalmSync (port)"" dir=in action=allow protocol=TCP localport=9001 profile=any"; \
+    Parameters: "advfirewall firewall add rule name=""PalmSync"" dir=in action=allow program=""{app}\palmsync-daemon.exe"" enable=yes profile=any remoteip=localsubnet"; \
     Flags: runhidden waituntilterminated
 
 ; Launch the tray app right after install

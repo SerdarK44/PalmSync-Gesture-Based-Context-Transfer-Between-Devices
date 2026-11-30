@@ -62,3 +62,7 @@ installer/redist/*.exe
 
 # Camera validation recordings (eye/run-camera-tests.ps1)
 test-results/
+
+# Personal documents (thesis, reports) - never published
+/documents/tez/
+/PalmSync_Bitirme_*

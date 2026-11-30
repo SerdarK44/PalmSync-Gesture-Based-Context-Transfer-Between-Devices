@@ -8,8 +8,9 @@ namespace PalmSync.Tray.Services;
 /// read the user's VS Code window title and clipboard, and needs no admin.
 public static class DaemonManager
 {
-    private static Process? _proc;
-    private static bool _stopping;
+    // Read without the lock by the Exited callback (see OnExited).
+    private static volatile Process? _proc;
+    private static volatile bool _stopping;
     private static readonly object Lock = new();
 
     public static bool IsRunning
@@ -42,6 +43,15 @@ public static class DaemonManager
     /// be written; the daemon reads it on launch.
     public static void Restart()
     {
+        // The UI thread and the auto-restart can both get here; one at a time
+        // so they never leave two daemons fighting over the ports.
+        lock (RestartGate) RestartLocked();
+    }
+
+    private static readonly object RestartGate = new();
+
+    private static void RestartLocked()
+    {
         if (!File.Exists(DaemonPath))
             throw new FileNotFoundException(
                 "palmsync-daemon.exe bulunamadı. PalmSync'i yeniden kur.", DaemonPath);
@@ -71,30 +81,72 @@ public static class DaemonManager
             {
                 _proc.EnableRaisingEvents = true;
                 var p = _proc;
-                p.Exited += (_, _) =>
-                {
-                    // Only unexpected exits are worth a warning.
-                    if (!_stopping)
-                        AppLog.Warn($"Arka plan servisi beklenmedik şekilde kapandı (çıkış kodu {p.ExitCode}). " +
-                                    "Ayrıntı için Daemon kayıtlarına bak.");
-                };
+                p.Exited += (_, _) => OnExited(p);
                 AppLog.Debug($"Daemon başlatıldı (PID {_proc.Id})");
             }
         }
     }
 
+    // Windows ends child processes with this code at sign-out / shutdown.
+    private const int ExitTerminatedBySystem = 0x40010004;
+    private const int MaxAutoRestarts = 5;
+    private static readonly TimeSpan AutoRestartWindow = TimeSpan.FromMinutes(5);
+    private static readonly Queue<DateTime> AutoRestarts = new();
+
+    /// Without this a crashed or killed daemon left the session dead (no
+    /// gestures, no transfers) until the user restarted PalmSync.
+    private static void OnExited(Process p)
+    {
+        int code;
+        try { code = p.ExitCode; } catch { code = -1; }
+
+        // Never take Lock here: Stop() disposes the Process, and Dispose waits
+        // for this callback to finish — holding Lock there froze the UI.
+        // Stop() clears _proc before killing, so a deliberate stop returns here.
+        if (_stopping || !ReferenceEquals(p, _proc) || code == ExitTerminatedBySystem) return;
+
+        lock (AutoRestarts)
+        {
+
+            var now = DateTime.Now;
+            while (AutoRestarts.Count > 0 && now - AutoRestarts.Peek() > AutoRestartWindow)
+                AutoRestarts.Dequeue();
+            if (AutoRestarts.Count >= MaxAutoRestarts)
+            {
+                AppLog.Error($"Arka plan servisi tekrar tekrar kapandı (çıkış kodu {code}); otomatik yeniden başlatma durduruldu. " +
+                             "Ayrıntı için Daemon kayıtlarına bak.");
+                return;
+            }
+            AutoRestarts.Enqueue(now);
+        }
+
+        AppLog.Warn($"Arka plan servisi beklenmedik şekilde kapandı (çıkış kodu {code}); yeniden başlatılıyor.");
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(TimeSpan.FromSeconds(2));
+            // A session change in the meantime already started (or stopped) one.
+            if (_stopping || !ReferenceEquals(p, _proc)) return;
+            try { Restart(); }
+            catch (Exception ex) { AppLog.Error("Arka plan servisi yeniden başlatılamadı", ex); }
+        });
+    }
+
     public static void Stop()
     {
+        Process? p;
         lock (Lock)
         {
             _stopping = true;
-            if (_proc is { HasExited: false })
-            {
-                try { _proc.Kill(true); _proc.WaitForExit(2000); }
-                catch { /* ignore */ }
-            }
-            _proc?.Dispose();
+            p = _proc;
             _proc = null;
         }
+        if (p == null) return;
+        // Outside the lock: Dispose waits for a running Exited callback.
+        try
+        {
+            if (!p.HasExited) { p.Kill(true); p.WaitForExit(2000); }
+        }
+        catch { /* ignore */ }
+        p.Dispose();
     }
 }

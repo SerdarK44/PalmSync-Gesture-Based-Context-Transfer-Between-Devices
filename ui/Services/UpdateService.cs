@@ -16,8 +16,8 @@ public record UpdateInfo(Version Version, string Tag, string Notes, string Setup
 /// on GitHub. The app checks the latest release at start-up and every few
 /// hours; if it is newer than the running version it offers it (or installs
 /// it by itself when the user chose automatic updates). The download is
-/// checked against the published SHA-256 — and, if the setup is signed,
-/// against the PalmSync certificate — before it is run.
+/// checked against the published SHA-256 and must carry a valid signature by
+/// the pinned PalmSync certificate (see Authenticode) before it is run.
 public static class UpdateService
 {
     /// The GitHub repository releases are published to (owner/name).
@@ -169,9 +169,14 @@ public static class UpdateService
                 }
             }
 
-            var problem = await VerifyAsync(info, file);
+            // From here until the installer has started, the file stays open
+            // with no write/delete sharing: what is verified is what runs —
+            // another program cannot swap it in between.
+            await using var locked = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var problem = await VerifyAsync(info, file, locked);
             if (problem != null)
             {
+                await locked.DisposeAsync();
                 File.Delete(file);
                 AppLog.Error($"İndirilen güncelleme doğrulanamadı, kurulmadı: {problem}");
                 return "İndirilen dosya doğrulanamadı, güvenlik için kurulmadı.\n\n" + problem;
@@ -203,38 +208,21 @@ public static class UpdateService
         }
     }
 
-    /// SHA-256 must match the published `.sha256`; if the setup carries an
-    /// Authenticode signature, its certificate must be the PalmSync one.
-    private static async Task<string?> VerifyAsync(UpdateInfo info, string file)
+    /// SHA-256 must match the published `.sha256`, and the setup must carry a
+    /// valid Authenticode signature by the pinned PalmSync certificate.
+    /// The `.sha256` comes from the same release as the setup, so it only
+    /// catches broken downloads; the signature is what proves who built it.
+    private static async Task<string?> VerifyAsync(UpdateInfo info, string file, FileStream locked)
     {
         if (info.ShaUrl == null) return "Sürüm sayfasında SHA-256 özeti (.sha256) yok.";
 
         var expected = (await Http.GetStringAsync(info.ShaUrl)).Trim().Split(' ', '\t')[0].ToLowerInvariant();
-        string actual;
-        await using (var fs = File.OpenRead(file))
-            actual = Convert.ToHexString(await SHA256.HashDataAsync(fs)).ToLowerInvariant();
-        if (expected != actual) return $"SHA-256 uyuşmuyor (beklenen {expected[..12]}…, gelen {actual[..12]}…).";
+        locked.Position = 0;
+        var actual = Convert.ToHexString(await SHA256.HashDataAsync(locked)).ToLowerInvariant();
+        if (expected.Length != 64 || expected != actual)
+            return $"SHA-256 uyuşmuyor (beklenen {expected[..Math.Min(12, expected.Length)]}…, gelen {actual[..12]}…).";
 
-        try
-        {
-#pragma warning disable SYSLIB0057
-            using var signer = new X509Certificate2(X509Certificate.CreateFromSignedFile(file));
-#pragma warning restore SYSLIB0057
-            var ourCert = Path.Combine(AppContext.BaseDirectory, "..", "PalmSync-PublicCert.cer");
-            if (File.Exists(ourCert))
-            {
-#pragma warning disable SYSLIB0057
-                using var ours = new X509Certificate2(ourCert);
-#pragma warning restore SYSLIB0057
-                if (!string.Equals(signer.Thumbprint, ours.Thumbprint, StringComparison.OrdinalIgnoreCase))
-                    return $"Kurulum dosyası başka bir sertifikayla imzalanmış ({signer.Subject}).";
-            }
-        }
-        catch (CryptographicException)
-        {
-            // Not signed: the SHA-256 check above is what protects us.
-        }
-        return null;
+        return Authenticode.VerifyPalmSync(file, locked.SafeFileHandle);
     }
 
     /// Download + install, then close PalmSync (the installer reopens it).
@@ -271,9 +259,18 @@ public static class UpdateService
         _timer?.Dispose();
         _timer = new System.Threading.Timer(async _ =>
         {
-            if (UISettingsManager.Load().UpdateMode == "off") return;
-            var info = await CheckAsync();
-            if (info != null) await onAvailable(info);
+            // A timer callback is effectively async void: an exception here
+            // would end the whole app.
+            try
+            {
+                if (UISettingsManager.Load().UpdateMode == "off") return;
+                var info = await CheckAsync();
+                if (info != null) await onAvailable(info);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("Arka plan güncelleme kontrolü başarısız: " + ex.Message);
+            }
         }, null, TimeSpan.FromSeconds(15), TimeSpan.FromHours(6));
     }
 }

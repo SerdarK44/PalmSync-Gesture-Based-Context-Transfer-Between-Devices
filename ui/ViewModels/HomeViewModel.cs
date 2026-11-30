@@ -29,6 +29,17 @@ public class HomeViewModel : ViewModelBase, IDisposable
     private Brush _statusBrush = Brushes.Gray;
     private string _flash = "";
     private int _waitingCycles;
+    private int _addressCheckTicks;
+    private int _scanTicks;
+    private bool _scanning;
+    private HostItem? _selectedHost;
+    /// Joined but not yet confirmed: saved as a known host once connected.
+    private PendingPair? _pendingPair;
+    /// Address we left when following a host that seemed to have moved; if
+    /// the "moved" host cannot prove the password, we go back to it.
+    private (string Ip, ushort Port)? _followedFrom;
+
+    private record PendingPair(string? NodeId, string? Name, string Ip, ushort Port, string Password);
     private bool _cameraOn;
     private string? _cameraError;
     private ImageSource? _previewFrame;
@@ -60,6 +71,41 @@ public class HomeViewModel : ViewModelBase, IDisposable
     public string HostIp { get => _hostIp; set => Set(ref _hostIp, value); }
     public string InputCode { get => _inputCode; set => Set(ref _inputCode, value); }
     public string InputPassword { get => _inputPassword; set => Set(ref _inputPassword, value); }
+
+    /// Hosts answering on this network right now (Oturuma katıl screen).
+    public ObservableCollection<HostItem> NearbyHosts { get; } = new();
+    /// Hosts joined before (Home screen, one click).
+    public ObservableCollection<HostItem> SavedHostItems { get; } = new();
+    public bool HasSavedHosts => SavedHostItems.Count > 0;
+    public bool NoNearbyHosts => NearbyHosts.Count == 0 && !_scanning;
+    public string ScanText => _scanning ? "Aranıyor…" : "🔄 Yenile";
+
+    /// A host picked from the list that still needs its password.
+    public HostItem? SelectedHost
+    {
+        get => _selectedHost;
+        set
+        {
+            if (Set(ref _selectedHost, value))
+            {
+                OnPropertyChanged(nameof(ShowCodeInput));
+                OnPropertyChanged(nameof(HasSelectedHost));
+                OnPropertyChanged(nameof(PasswordPrompt));
+            }
+        }
+    }
+    public bool ShowCodeInput => SelectedHost == null;
+    public bool HasSelectedHost => SelectedHost != null;
+    public string PasswordPrompt => SelectedHost != null
+        ? $"{SelectedHost.Name} bilgisayarının şifresi (yalnızca bir kez)"
+        : "Şifre";
+
+    private void SetScanning(bool on)
+    {
+        _scanning = on;
+        OnPropertyChanged(nameof(NoNearbyHosts));
+        OnPropertyChanged(nameof(ScanText));
+    }
     public string StatusText { get => _statusText; set => Set(ref _statusText, value); }
     /// Short status for the header badge ("Bağlı", "Bekleniyor"...).
     public string PillText { get => _pillText; set => Set(ref _pillText, value); }
@@ -112,6 +158,11 @@ public class HomeViewModel : ViewModelBase, IDisposable
     public ICommand CopyCodeCommand { get; }
     public ICommand CopyPasswordCommand { get; }
     public ICommand OpenSystemCheckCommand { get; }
+    public ICommand ConnectHostCommand { get; }
+    public ICommand ForgetHostCommand { get; }
+    public ICommand ScanCommand { get; }
+    public ICommand ManualCodeCommand { get; }
+    public ICommand RenewPasswordCommand { get; }
     public ICommand InstallUpdateCommand { get; }
     public ICommand SkipUpdateCommand { get; }
 
@@ -129,9 +180,24 @@ public class HomeViewModel : ViewModelBase, IDisposable
     public HomeViewModel()
     {
         StartHostingCommand = new RelayCommand(StartHosting);
-        ShowConnectCommand = new RelayCommand(() => State = HomeState.ConnectInput);
+        ShowConnectCommand = new RelayCommand(() =>
+        {
+            SelectedHost = null;
+            State = HomeState.ConnectInput;
+            _ = ScanAsync();
+        });
         JoinCommand = new AsyncRelayCommand(Join);
-        BackCommand = new RelayCommand(() => State = HomeState.Idle);
+        BackCommand = new RelayCommand(() =>
+        {
+            SelectedHost = null;
+            State = HomeState.Idle;
+            LoadSavedHosts();
+        });
+        ConnectHostCommand = new RelayCommand<HostItem>(h => { if (h != null) _ = ConnectHostAsync(h); });
+        ForgetHostCommand = new RelayCommand<HostItem>(ForgetHost);
+        ScanCommand = new AsyncRelayCommand(ScanAsync);
+        ManualCodeCommand = new RelayCommand(() => SelectedHost = null);
+        RenewPasswordCommand = new RelayCommand(RenewPassword);
         GrabCommand = new AsyncRelayCommand(GrabAsync);
         RestoreCommand = new RelayCommand(() => SendGesture("drop", "Geri yükleme istendi ✓"));
         StopCommand = new RelayCommand(Stop);
@@ -181,8 +247,10 @@ public class HomeViewModel : ViewModelBase, IDisposable
         _timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
         _timer.Tick += (_, _) => RefreshStatus();
 
+        LoadSavedHosts();
         RestoreFromExistingSession();
         RefreshActivity();
+        if (State == HomeState.Idle && HasSavedHosts) _ = ScanAsync();
         _timer.Start();
     }
 
@@ -237,7 +305,11 @@ public class HomeViewModel : ViewModelBase, IDisposable
         SessionController.JoinTarget target;
         try
         {
-            target = SessionController.Join(InputCode, InputPassword);
+            var host = SelectedHost;
+            target = host != null
+                ? SessionController.JoinAddress(host.Ip, host.Port, InputPassword)
+                : SessionController.Join(InputCode, InputPassword);
+            _pendingPair = new PendingPair(host?.NodeId, host?.Name, target.Ip, target.Port, InputPassword.Trim());
         }
         catch (Exception ex)
         {
@@ -246,7 +318,14 @@ public class HomeViewModel : ViewModelBase, IDisposable
             return;
         }
 
+        await AfterJoinAsync(target);
+    }
+
+    /// Shared by code entry, a host picked from the list and a saved host.
+    private async Task AfterJoinAsync(SessionController.JoinTarget target)
+    {
         _waitingCycles = 0;
+        SelectedHost = null;
         State = HomeState.Connected;
         SetStatus("Bağlanılıyor…", "Bağlanıyor", Brushes.DarkOrange);
         InputPassword = "";
@@ -267,6 +346,198 @@ public class HomeViewModel : ViewModelBase, IDisposable
                 "Ev sahibi bilgisayarda ❔ Sorun giderme'yi aç.",
                 "Ulaşılamıyor", Brushes.Firebrick);
         }
+    }
+
+    // ── Nearby & saved hosts ────────────────────────────────
+
+    private void LoadSavedHosts()
+    {
+        var online = SavedHostItems.Where(h => h.IsOnline).ToDictionary(h => h.NodeId, h => h.Ip);
+        SavedHostItems.Clear();
+        foreach (var h in Pairing.SavedHosts())
+        {
+            SavedHostItems.Add(new HostItem(h.NodeId, h.Name)
+            {
+                Ip = online.TryGetValue(h.NodeId, out var ip) ? ip : h.LastIp,
+                Port = h.Port,
+                IsSaved = true,
+                IsOnline = online.ContainsKey(h.NodeId),
+            });
+        }
+        OnPropertyChanged(nameof(HasSavedHosts));
+    }
+
+    /// Broadcast once and refresh both lists (online marks, current IPs).
+    private async Task ScanAsync()
+    {
+        if (_scanning) return;
+        SetScanning(true);
+        try
+        {
+            var self = ConfigManager.Load().NodeId;
+            var found = (await Discovery.FindAsync(TimeSpan.FromSeconds(1.5)))
+                .Where(h => h.NodeId != self).ToList();
+
+            foreach (var item in SavedHostItems)
+            {
+                var hit = found.FirstOrDefault(f => f.NodeId == item.NodeId);
+                item.IsOnline = hit != null;
+                if (hit != null)
+                {
+                    // Shown, but saved only once a connection there succeeds:
+                    // anyone on the network can answer a discovery query.
+                    item.Ip = hit.Ip;
+                    item.Port = hit.Port;
+                }
+            }
+
+            var saved = Pairing.SavedHosts().Select(h => h.NodeId).ToHashSet();
+            NearbyHosts.Clear();
+            foreach (var f in found)
+                NearbyHosts.Add(new HostItem(f.NodeId, f.Name)
+                {
+                    Ip = f.Ip, Port = f.Port, IsOnline = true, IsSaved = saved.Contains(f.NodeId),
+                });
+            if (SelectedHost != null && NearbyHosts.FirstOrDefault(h => h.NodeId == SelectedHost.NodeId) is { } again)
+                SelectedHost.Ip = again.Ip;
+        }
+        finally
+        {
+            SetScanning(false);
+        }
+    }
+
+    private async Task ConnectHostAsync(HostItem host)
+    {
+        var saved = Pairing.Find(host.NodeId);
+        var password = saved != null ? Pairing.PasswordFor(saved) : null;
+        if (password == null)
+        {
+            // First time with this host: only the password is needed, no code.
+            InputPassword = "";
+            SelectedHost = host;
+            State = HomeState.ConnectInput;
+            return;
+        }
+
+        SessionController.JoinTarget target;
+        try
+        {
+            target = SessionController.JoinAddress(host.Ip, host.Port, password);
+            _pendingPair = new PendingPair(host.NodeId, host.Name, host.Ip, host.Port, password);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn("Oturuma katılınamadı: " + ex.Message);
+            MessageBox.Show(ex.Message, "PalmSync", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        AppLog.Info($"⚡ Kayıtlı bilgisayara bağlanılıyor: {host.Name}");
+        await AfterJoinAsync(target);
+    }
+
+    private void ForgetHost(HostItem? host)
+    {
+        if (host == null) return;
+        Pairing.Forget(host.NodeId);
+        foreach (var h in NearbyHosts.Where(h => h.NodeId == host.NodeId)) h.IsSaved = false;
+        LoadSavedHosts();
+        ShowFlash($"{host.Name} unutuldu");
+    }
+
+    private void RenewPassword()
+    {
+        var ok = MessageBox.Show(
+            "Yeni şifre oluşturulsun mu?\n\nDaha önce bağlanan bilgisayarlar yeni şifreyi bir kez girmek zorunda kalır.",
+            "PalmSync", MessageBoxButton.YesNo, MessageBoxImage.Question);
+        if (ok != MessageBoxResult.Yes) return;
+        try
+        {
+            if (SessionController.RenewHostPassword() is { } info)
+            {
+                Password = info.Password;
+                Code = info.Code;
+                ShowFlash("Yeni şifre hazır");
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("Yeni şifre oluşturulamadı", ex);
+        }
+    }
+
+    /// First successful connection: remember the host (the password is never
+    /// asked again). A host found by code is identified by asking its IP.
+    private async Task SavePendingPairAsync(PendingPair p)
+    {
+        var nodeId = p.NodeId;
+        var name = p.Name;
+        if (nodeId == null)
+        {
+            var hit = (await Discovery.FindAsync(TimeSpan.FromSeconds(1.5), p.Ip)).FirstOrDefault();
+            if (hit == null) return;   // host too old to answer discovery
+            nodeId = hit.NodeId;
+            name = hit.Name;
+        }
+        Pairing.Remember(nodeId, name ?? p.Ip, p.Ip, p.Port, p.Password);
+        LoadSavedHosts();
+        AppLog.Info($"💾 {name} kaydedildi — bir dahaki sefere tek tıkla bağlanılır");
+    }
+
+    /// The joined host's password changed (or was mistyped): stop retrying
+    /// and ask for it, instead of failing forever.
+    private void HandleWrongPassword()
+    {
+        var (ip, port) = SessionController.CurrentMaster();
+        var saved = Pairing.SavedHosts().FirstOrDefault(h => h.LastIp == ip && h.Port == port);
+        // We followed a "moved" host and it could not prove the password:
+        // most likely another computer answered for it. Go back quietly.
+        if (_followedFrom is { } back)
+        {
+            _followedFrom = null;
+            _pendingPair = null;
+            AppLog.Warn($"{ip} adresindeki bilgisayar şifreyi doğrulayamadı — eski adrese ({back.Ip}) dönülüyor");
+            SessionController.MoveToHostAddress(back.Ip, back.Port);
+            _waitingCycles = 0;
+            return;
+        }
+
+        var retry = _pendingPair is { NodeId: { } id } pp
+            ? new HostItem(id, pp.Name ?? ip) { Ip = ip, Port = port, IsOnline = true }
+            : saved != null ? new HostItem(saved.NodeId, saved.Name) { Ip = ip, Port = port, IsOnline = true }
+            : null;
+        // The saved host is NOT forgotten here: a look-alike on the network
+        // must not be able to wipe it. A new password replaces it on success.
+
+        AppLog.Warn("Şifre kabul edilmedi — yeniden sorulacak");
+        _pendingPair = null;
+        Stop();
+        InputPassword = "";
+        SelectedHost = retry;
+        State = HomeState.ConnectInput;
+        MessageBox.Show(retry != null
+                ? $"{retry.Name} şifreyi kabul etmedi (şifre değişmiş olabilir). Ev sahibi ekranındaki şifreyi gir."
+                : "Şifre yanlış. Ev sahibi ekranındaki kodu ve şifreyi kontrol edip tekrar gir.",
+            "PalmSync", MessageBoxButton.OK, MessageBoxImage.Warning);
+    }
+
+    /// The joined host got a new IP (DHCP, other Wi-Fi): find it again by its
+    /// node id and follow it, so the session heals without a new code.
+    private async Task FollowMovedHostAsync()
+    {
+        var (ip, port) = SessionController.CurrentMaster();
+        var saved = Pairing.SavedHosts().FirstOrDefault(h => h.LastIp == ip && h.Port == port);
+        if (saved == null) return;
+        var hit = (await Discovery.FindAsync(TimeSpan.FromSeconds(1.5)))
+            .FirstOrDefault(h => h.NodeId == saved.NodeId);
+        if (hit == null || (hit.Ip == ip && hit.Port == port)) return;
+        if (Pairing.PasswordFor(saved) is not { } password) return;
+        // The new address is saved only after the host there proves the
+        // password (mutual handshake); otherwise HandleWrongPassword returns.
+        _followedFrom = (ip, port);
+        _pendingPair = new PendingPair(saved.NodeId, saved.Name, hit.Ip, hit.Port, password);
+        SessionController.MoveToHostAddress(hit.Ip, hit.Port);
+        _waitingCycles = 0;
     }
 
     private async Task GrabAsync()
@@ -363,6 +634,7 @@ public class HomeViewModel : ViewModelBase, IDisposable
         Code = "";
         Password = "";
         State = HomeState.Idle;
+        LoadSavedHosts();
     }
 
     private void SetStatus(string text, string pill, Brush brush)
@@ -391,7 +663,12 @@ public class HomeViewModel : ViewModelBase, IDisposable
             }
         }
 
-        if (State is not (HomeState.Hosting or HomeState.Connected)) return;
+        // Keep the host lists fresh while they are on screen (~every 6 s).
+        if (State is HomeState.Idle or HomeState.ConnectInput)
+        {
+            if (++_scanTicks % 3 == 0 && (State == HomeState.ConnectInput || HasSavedHosts)) _ = ScanAsync();
+            return;
+        }
 
         if (!DaemonManager.IsRunning)
         {
@@ -401,16 +678,46 @@ public class HomeViewModel : ViewModelBase, IDisposable
         }
 
         var isMaster = State == HomeState.Hosting;
+
+        // Follow a Wi-Fi switch / new DHCP lease while hosting (every ~30 s).
+        if (isMaster && ++_addressCheckTicks % 15 == 0
+            && SessionController.CurrentHostInfo() is { } host && host.Code != Code)
+        {
+            Code = host.Code;
+            HostIp = host.Ip;
+        }
+
         var peer = LogWatcher.GetStatus(isMaster);
+
+        if (!isMaster && peer != PeerStatus.Connected && LogWatcher.SlaveAuthFailed)
+        {
+            HandleWrongPassword();
+            return;
+        }
+        if (peer != PeerStatus.Connected && LogWatcher.VersionMismatch)
+        {
+            SetStatus("Diğer bilgisayardaki PalmSync sürümü bununla uyumlu değil. İki bilgisayarı da en son sürüme güncelle.",
+                      "Sürüm farkı", Brushes.DarkOrange);
+            return;
+        }
 
         if (peer == PeerStatus.Connected)
         {
+            _followedFrom = null;
+            if (!isMaster && _pendingPair is { } pair)
+            {
+                _pendingPair = null;
+                _ = SavePendingPairAsync(pair);
+            }
             _waitingCycles = 0;
             SetStatus(isMaster ? "Diğer bilgisayar bağlandı ✓  Artık yakalayıp geri yükleyebilirsin."
                                : "Oturuma bağlandın ✓  Artık yakalayıp geri yükleyebilirsin.",
                       "Bağlı", Brushes.SeaGreen);
             return;
         }
+
+        // Not connected for a while: maybe the host moved to another IP.
+        if (!isMaster && ++_addressCheckTicks % 10 == 5) _ = FollowMovedHostAsync();
 
         // Keep the "unreachable" explanation from Join() instead of overwriting it.
         if (PillText == "Ulaşılamıyor") return;

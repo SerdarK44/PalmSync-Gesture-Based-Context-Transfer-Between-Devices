@@ -42,6 +42,90 @@ impl Validator {
         Ok(())
     }
 
+    /// A path the receiver will look up on its own disk (project, document,
+    /// folder, program hint): a local drive path (`C:\...`) or the portable
+    /// `%VAR%\...` form. Network shares, WebDAV and device paths are
+    /// rejected — merely checking whether `\\host\share\x` exists makes
+    /// Windows send the user's credentials (NTLM) to that host.
+    pub fn validate_local_path(path: &str) -> anyhow::Result<()> {
+        Self::validate_path(path)?;
+        let lower = path.to_ascii_lowercase();
+        let b = path.as_bytes();
+        let sep = |c: u8| c == b'\\' || c == b'/';
+        if b.len() >= 2 && sep(b[0]) && sep(b[1]) {
+            anyhow::bail!("network or device paths are not accepted");
+        }
+        if lower.contains("davwwwroot") || lower.contains("@ssl") || lower.contains("::$") {
+            anyhow::bail!("network or stream paths are not accepted");
+        }
+        let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && sep(b[2]);
+        // `%VAR%\rest`: a variable name, then a separator (or nothing).
+        let portable = path.strip_prefix('%').and_then(|r| r.find('%').map(|i| (r, i))).is_some_and(
+            |(r, i)| i > 0 && r.as_bytes().get(i + 1).is_none_or(|c| sep(*c)),
+        );
+        if !drive && !portable {
+            anyhow::bail!("path must be a local drive path");
+        }
+        // A drive letter and nothing else may use ':' (no "C:\x:stream").
+        if b.get(2..).is_some_and(|tail| tail.contains(&b':')) {
+            anyhow::bail!("path contains ':'");
+        }
+        if path.chars().any(|c| matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')) {
+            anyhow::bail!("path contains invisible formatting characters");
+        }
+        Ok(())
+    }
+
+    /// Percent-encode the characters [`validate_url`] refuses (spaces, quotes,
+    /// `|`...) so an address copied from a browser still travels; invisible
+    /// formatting characters are dropped.
+    pub fn normalize_url(url: &str) -> String {
+        let mut out = String::with_capacity(url.len());
+        for c in url.trim().chars() {
+            match c {
+                '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}' => {}
+                ' ' | '"' | '<' | '>' | '\\' | '`' | '^' | '{' | '}' | '|' => {
+                    out.push_str(&format!("%{:02X}", c as u32));
+                }
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    /// A web page address the receiver opens in a browser: http(s) only,
+    /// with a host, no user:password@, and nothing that could break out of
+    /// the quoted `%1` of a browser's command line.
+    pub fn validate_url(url: &str) -> anyhow::Result<()> {
+        if url.len() > 2048 {
+            anyhow::bail!("browser url too long");
+        }
+        let lower = url.to_ascii_lowercase();
+        let rest = if let Some(r) = lower.strip_prefix("https://") {
+            r
+        } else if let Some(r) = lower.strip_prefix("http://") {
+            r
+        } else {
+            anyhow::bail!("browser url must be http(s)");
+        };
+        if url.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '"' | '<' | '>' | '\\' | '`' | '^' | '{' | '}' | '|')
+                || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+        }) {
+            anyhow::bail!("browser url contains characters that are not allowed");
+        }
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() || authority.starts_with(':') {
+            anyhow::bail!("browser url has no host");
+        }
+        if authority.contains('@') {
+            anyhow::bail!("browser url must not carry a user name or password");
+        }
+        Ok(())
+    }
+
     /// Validate a bare file name (no separators allowed).
     pub fn validate_file_name(name: &str) -> anyhow::Result<()> {
         if name.is_empty() {
@@ -113,7 +197,7 @@ impl Validator {
     /// validated only when present. A snapshot must still carry *something*.
     pub fn validate_snapshot(snap: &StateSnapshot) -> anyhow::Result<()> {
         if !snap.project_path.is_empty() {
-            Self::validate_path(&snap.project_path)?;
+            Self::validate_local_path(&snap.project_path)?;
         }
         if !snap.file_name.is_empty() {
             Self::validate_file_name(&snap.file_name)?;
@@ -167,17 +251,7 @@ impl Validator {
             anyhow::bail!("cursor line out of range");
         }
         if !snap.browser_url.is_empty() {
-            if snap.browser_url.len() > 2048 {
-                anyhow::bail!("browser url too long");
-            }
-            if !(snap.browser_url.starts_with("http://")
-                || snap.browser_url.starts_with("https://"))
-            {
-                anyhow::bail!("browser url must be http(s)");
-            }
-            if snap.browser_url.chars().any(|c| c.is_control()) {
-                anyhow::bail!("browser url contains control characters");
-            }
+            Self::validate_url(&snap.browser_url)?;
         }
         Ok(())
     }
@@ -211,7 +285,8 @@ impl Validator {
             ("folder path", &app.folder_path),
         ] {
             if !value.is_empty() {
-                Self::validate_path(value).map_err(|e| anyhow::anyhow!("app {}: {}", name, e))?;
+                Self::validate_local_path(value)
+                    .map_err(|e| anyhow::anyhow!("app {}: {}", name, e))?;
             }
         }
         Ok(())
@@ -516,6 +591,48 @@ mod tests {
         let mut s = snapshot();
         s.screenshot_jpeg_b64 = "A".repeat(MAX_SCREENSHOT_B64_LEN + 4);
         assert!(Validator::validate_snapshot(&s).is_err());
+    }
+
+    #[test]
+    fn network_paths_rejected() {
+        for p in [
+            r"\\attacker\share\proj",
+            "//attacker/share/proj",
+            r"\/attacker\share",
+            r"\\attacker@SSL\DavWWWRoot\x",
+            r"\\?\C:\x",
+            r"\\.\pipe\x",
+            r"relative\path",
+            r"C:\x\file.txt:hidden",
+        ] {
+            assert!(Validator::validate_local_path(p).is_err(), "{}", p);
+            let mut s = snapshot();
+            s.app.folder_path = p.into();
+            assert!(Validator::validate_snapshot(&s).is_err(), "{}", p);
+        }
+        assert!(Validator::validate_local_path(r"C:\Users\dev\project").is_ok());
+        assert!(Validator::validate_local_path(r"%LOCALAPPDATA%\Programs\x\x.exe").is_ok());
+        assert!(Validator::validate_local_path("%").is_err());
+    }
+
+    #[test]
+    fn urls_are_checked_strictly() {
+        for ok in ["https://example.com/a?b=c#d", "HTTP://example.com", "https://tr.wikipedia.org/wiki/Ağ"] {
+            assert!(Validator::validate_url(ok).is_ok(), "{}", ok);
+        }
+        for bad in [
+            "javascript:alert(1)",
+            "file:///C:/x",
+            "https://",
+            "https:///path",
+            "https://user:pw@example.com/",
+            "https://example.com/\" --flag",
+            "https://example.com/a b",
+            "https://ex\u{202E}moc.com",
+            "ms-msdt:/id",
+        ] {
+            assert!(Validator::validate_url(bad).is_err(), "{}", bad);
+        }
     }
 
     #[test]

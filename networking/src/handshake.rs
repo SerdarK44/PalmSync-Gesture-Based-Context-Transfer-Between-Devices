@@ -1,62 +1,50 @@
-use rand::RngCore;
-use sha2::{Digest, Sha256};
+//! Handshake messages (protocol 2, SPAKE2 — see `palmsync_shared::crypto`).
+//!
+//! ```text
+//! joiner -> host : Init      { node_id, protocol, pake: A }
+//! host -> joiner : Challenge { master_node_id, pake: B, confirm: host tag }
+//!                  joiner checks the host tag (host knows the password)
+//! joiner -> host : Proof     { node_id, proof: joiner tag }
+//!                  host checks the joiner tag
+//! host -> joiner : Result    { accepted }
+//! ```
 
-use palmsync_shared::crypto::compute_password_hash;
+use palmsync_shared::crypto::PROTOCOL_VERSION;
 use palmsync_shared::{
     HandshakeChallenge, HandshakeInit, HandshakeProof, HandshakeResponse, NodeType, RpcMessage,
 };
 
-pub fn build_init(node_id: &str) -> HandshakeInit {
-    HandshakeInit {
+/// Bound on every handshake step, so a peer that connects and then says
+/// nothing cannot hold a connection (and its task) open.
+pub const STEP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Largest handshake message accepted (they are a few hundred bytes).
+pub const MAX_HANDSHAKE_MESSAGE: usize = 4 * 1024;
+
+/// What the host says when the joiner speaks an older protocol.
+pub const OLD_VERSION_MESSAGE: &str =
+    "PalmSync version mismatch: update PalmSync on both computers";
+
+/// Error text when key confirmation fails. The tray app recognises it.
+pub const AUTH_FAILED_MESSAGE: &str = "Authentication failed: invalid proof";
+
+pub fn wrap_init(node_id: &str, pake: &str) -> String {
+    serde_json::to_string(&RpcMessage::HandshakeInit(HandshakeInit {
         node_id: node_id.to_string(),
         node_type: NodeType::Slave,
         version: env!("PALMSYNC_VERSION").to_string(),
-    }
+        protocol: PROTOCOL_VERSION,
+        pake: pake.to_string(),
+    }))
+    .unwrap()
 }
 
-/// 32-byte random challenge nonce, hex encoded. Fresh per connection.
-pub fn generate_nonce() -> String {
-    let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
-    hex::encode(bytes)
-}
-
-/// proof = SHA-256(password_hash : nonce), where password_hash is the
-/// SHA-256 of the shared password. The wire never carries a reusable secret.
-pub fn compute_proof(password: &str, nonce: &str) -> String {
-    proof_from_hash(&compute_password_hash(password), nonce)
-}
-
-fn proof_from_hash(password_hash: &str, nonce: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(password_hash.as_bytes());
-    hasher.update(b":");
-    hasher.update(nonce.as_bytes());
-    hex::encode(hasher.finalize())
-}
-
-/// Constant-time-ish comparison of the received proof against the expected one.
-pub fn verify_proof(proof: &str, password_hash: &str, nonce: &str) -> bool {
-    let expected = proof_from_hash(password_hash, nonce);
-    // Both are fixed-length hex strings; compare byte-wise without early exit.
-    if proof.len() != expected.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (a, b) in proof.bytes().zip(expected.bytes()) {
-        diff |= a ^ b;
-    }
-    diff == 0
-}
-
-pub fn wrap_init(init: HandshakeInit) -> String {
-    serde_json::to_string(&RpcMessage::HandshakeInit(init)).unwrap()
-}
-
-pub fn wrap_challenge(nonce: &str, master_node_id: &str) -> String {
+pub fn wrap_challenge(master_node_id: &str, pake: &str, confirm: &str) -> String {
     serde_json::to_string(&RpcMessage::HandshakeChallenge(HandshakeChallenge {
-        nonce: nonce.to_string(),
+        nonce: String::new(),
         master_node_id: master_node_id.to_string(),
+        pake: pake.to_string(),
+        confirm: confirm.to_string(),
     }))
     .unwrap()
 }
@@ -83,39 +71,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn proof_matches_for_correct_password() {
-        let password = "secret123";
-        let hash = compute_password_hash(password);
-        let nonce = generate_nonce();
-
-        let proof = compute_proof(password, &nonce);
-        assert!(verify_proof(&proof, &hash, &nonce));
+    fn init_carries_the_protocol_version_and_no_password_material() {
+        let json = wrap_init("node-1", "abcd");
+        match serde_json::from_str::<RpcMessage>(&json).unwrap() {
+            RpcMessage::HandshakeInit(i) => {
+                assert_eq!(i.protocol, PROTOCOL_VERSION);
+                assert_eq!(i.pake, "abcd");
+            }
+            _ => panic!("expected init"),
+        }
     }
 
     #[test]
-    fn proof_fails_for_wrong_password() {
-        let hash = compute_password_hash("correct");
-        let nonce = generate_nonce();
-
-        let proof = compute_proof("wrong", &nonce);
-        assert!(!verify_proof(&proof, &hash, &nonce));
-    }
-
-    #[test]
-    fn proof_is_nonce_bound_replay_resistant() {
-        let password = "secret123";
-        let hash = compute_password_hash(password);
-        let nonce1 = generate_nonce();
-        let nonce2 = generate_nonce();
-
-        // A proof captured for nonce1 must not authenticate under nonce2
-        let proof1 = compute_proof(password, &nonce1);
-        assert!(verify_proof(&proof1, &hash, &nonce1));
-        assert!(!verify_proof(&proof1, &hash, &nonce2));
-    }
-
-    #[test]
-    fn nonces_are_unique() {
-        assert_ne!(generate_nonce(), generate_nonce());
+    fn old_init_without_protocol_parses_as_version_zero() {
+        let old = r#"{"HandshakeInit":{"node_id":"n","node_type":"Slave","version":"1.0.1"}}"#;
+        match serde_json::from_str::<RpcMessage>(old).unwrap() {
+            RpcMessage::HandshakeInit(i) => assert_eq!(i.protocol, 0),
+            _ => panic!("expected init"),
+        }
     }
 }

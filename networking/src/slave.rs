@@ -2,14 +2,16 @@ use std::sync::Arc;
 
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
-use palmsync_shared::crypto::CryptoManager;
+use palmsync_shared::crypto::{Pake, Role};
 use palmsync_shared::validation::Validator;
 use palmsync_shared::{DeviceReport, HandshakeResponse, RpcMessage, StateSnapshot};
 
-use crate::handshake::{build_init, compute_proof, wrap_init, wrap_proof};
+use crate::handshake::{self, wrap_init, wrap_proof};
+use crate::rate_limiter::MAX_PAYLOAD_SIZE;
 use crate::rpc;
 
 /// How often the slave pings the master while connected.
@@ -17,17 +19,26 @@ pub const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_se
 /// No message from the master for this long = the link is dead.
 pub const DEAD_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const DROP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The DROP request waiting for its answer.
+#[derive(Default)]
+struct DropWait {
+    /// Where the next answer goes.
+    waiting: Option<oneshot::Sender<Option<StateSnapshot>>>,
+    /// Requests that timed out on this connection: their answers may still
+    /// arrive (in order) and must not be taken for a later request's.
+    stale: u32,
+}
 
 #[derive(Clone)]
 pub struct SlaveNode {
     node_id: String,
     master_url: String,
-    password: String,
-    crypto: Arc<CryptoManager>,
+    password: Arc<str>,
     outbound_tx: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
-    latest_drop: Arc<Mutex<Option<StateSnapshot>>>,
+    drop_wait: Arc<Mutex<DropWait>>,
     connected: Arc<Mutex<bool>>,
-    drop_signal: Arc<tokio::sync::Notify>,
     shutdown: Arc<tokio::sync::Notify>,
 }
 
@@ -36,12 +47,10 @@ impl SlaveNode {
         Self {
             node_id: uuid::Uuid::new_v4().to_string(),
             master_url: format!("ws://{}:{}", master_addr, master_port),
-            password: password.to_string(),
-            crypto: Arc::new(CryptoManager::new(password)),
+            password: Arc::from(password),
             outbound_tx: Arc::new(Mutex::new(None)),
-            latest_drop: Arc::new(Mutex::new(None)),
+            drop_wait: Arc::new(Mutex::new(DropWait::default())),
             connected: Arc::new(Mutex::new(false)),
-            drop_signal: Arc::new(tokio::sync::Notify::new()),
             shutdown: Arc::new(tokio::sync::Notify::new()),
         }
     }
@@ -67,52 +76,60 @@ impl SlaveNode {
     pub async fn connect(&self) -> anyhow::Result<HandshakeResponse> {
         log::info!("Connecting to master at {}", self.master_url);
 
-        let (ws_stream, _) =
-            tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(&self.master_url))
-                .await
-                .map_err(|_| anyhow::anyhow!("connection to master timed out"))??;
+        let ws_config = WebSocketConfig {
+            max_message_size: Some(MAX_PAYLOAD_SIZE),
+            max_frame_size: Some(MAX_PAYLOAD_SIZE),
+            ..Default::default()
+        };
+        let (ws_stream, _) = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            tokio_tungstenite::connect_async_with_config(&*self.master_url, Some(ws_config), false),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("connection to master timed out"))??;
         let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
-        // ── Challenge-response handshake ──
+        // ── SPAKE2 handshake (see handshake.rs) ──
 
-        // Step 1: announce identity (no secret on the wire)
+        // Step 1: identity + our SPAKE2 message (nothing guessable offline)
+        let pake = Pake::start(Role::Slave, &self.password);
         ws_tx
-            .send(Message::Text(wrap_init(build_init(&self.node_id))))
+            .send(Message::Text(wrap_init(&self.node_id, &pake.message)))
             .await?;
 
-        // Step 2: receive the challenge nonce
-        let challenge_msg = ws_rx
-            .next()
-            .await
-            .ok_or_else(|| anyhow::anyhow!("connection closed during handshake"))??;
-        let challenge = match challenge_msg {
-            Message::Text(txt) => match rpc::parse_message(&txt)? {
-                RpcMessage::HandshakeChallenge(c) => c,
-                RpcMessage::Error { message, .. } => {
-                    return Err(anyhow::anyhow!("handshake rejected: {}", message))
-                }
-                _ => return Err(anyhow::anyhow!("expected HandshakeChallenge")),
-            },
-            _ => return Err(anyhow::anyhow!("unexpected message type during handshake")),
+        // Step 2: the host's SPAKE2 message and its proof of the password
+        let challenge = match next_handshake_message(&mut ws_rx).await? {
+            RpcMessage::HandshakeChallenge(c) => c,
+            RpcMessage::Error { message, .. } => {
+                return Err(anyhow::anyhow!("handshake rejected: {}", message))
+            }
+            _ => return Err(anyhow::anyhow!("expected HandshakeChallenge")),
         };
+        if challenge.pake.is_empty() {
+            return Err(anyhow::anyhow!(
+                "handshake rejected: {} (the host runs an older PalmSync)",
+                handshake::OLD_VERSION_MESSAGE
+            ));
+        }
+        let keys = pake.finish(&challenge.pake)?;
+        if !keys.verify_peer(&challenge.confirm) {
+            // Wrong password here — or this is not the computer we meant to
+            // join. Either way nothing is sent to it.
+            return Err(anyhow::anyhow!(
+                "{} (the host could not prove the password: wrong password, or not the expected computer)",
+                handshake::AUTH_FAILED_MESSAGE
+            ));
+        }
 
-        // Step 3: answer with proof = SHA-256(password_hash : nonce)
-        let proof = compute_proof(&self.password, &challenge.nonce);
+        // Step 3: our proof
         ws_tx
-            .send(Message::Text(wrap_proof(&self.node_id, &proof)))
+            .send(Message::Text(wrap_proof(&self.node_id, &keys.my_confirmation())))
             .await?;
 
-        // Step 4: receive accept / reject
-        let resp_msg = ws_rx
-            .next()
-            .await
-            .ok_or_else(|| anyhow::anyhow!("connection closed during handshake"))??;
-        let hs_resp = match resp_msg {
-            Message::Text(txt) => match rpc::parse_message(&txt)? {
-                RpcMessage::HandshakeResult(resp) => resp,
-                _ => return Err(anyhow::anyhow!("unexpected response during handshake")),
-            },
-            _ => return Err(anyhow::anyhow!("unexpected message type during handshake")),
+        // Step 4: accept / reject
+        let hs_resp = match next_handshake_message(&mut ws_rx).await? {
+            RpcMessage::HandshakeResult(resp) => resp,
+            _ => return Err(anyhow::anyhow!("unexpected response during handshake")),
         };
 
         if !hs_resp.accepted {
@@ -123,6 +140,9 @@ impl SlaveNode {
             "Authenticated with master {}",
             palmsync_shared::short(&hs_resp.master_node_id, 8)
         );
+        let (mut sealer, mut opener) = keys.into_channel();
+        // A new connection: answers owed on the old one will never come.
+        *self.drop_wait.lock() = DropWait::default();
         *self.connected.lock() = true;
 
         // Outbound channel: plaintext JSON in, sealed on the wire
@@ -130,10 +150,9 @@ impl SlaveNode {
         let ping_tx = tx.clone();
         *self.outbound_tx.lock() = Some(tx);
 
-        let crypto_out = self.crypto.clone();
         let send_task = tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
-                let sealed = match crypto_out.seal(&msg) {
+                let sealed = match sealer.seal(&msg) {
                     Ok(s) => s,
                     Err(e) => {
                         log::error!("Outbound seal failed: {}", e);
@@ -148,9 +167,7 @@ impl SlaveNode {
 
         // Inbound: all post-handshake messages are encrypted envelopes
         let connected = self.connected.clone();
-        let latest_drop = self.latest_drop.clone();
-        let drop_signal = self.drop_signal.clone();
-        let crypto_in = self.crypto.clone();
+        let drop_wait = self.drop_wait.clone();
         let shutdown = self.shutdown.clone();
 
         tokio::spawn(async move {
@@ -180,11 +197,13 @@ impl SlaveNode {
                 match msg {
                     Message::Text(txt) => {
                         let txt_str: &str = &txt;
-                        let plain = match crypto_in.open(txt_str) {
+                        let plain = match opener.open(txt_str) {
                             Ok(p) => p,
                             Err(e) => {
-                                log::warn!("Undecryptable message from master: {}", e);
-                                continue;
+                                // Replayed, reordered or forged: stop trusting
+                                // this stream; the reconnect loop starts over.
+                                log::warn!("Undecryptable message from master: {} — closing", e);
+                                break;
                             }
                         };
                         if let Ok(rpc_msg) = rpc::parse_message(&plain) {
@@ -199,8 +218,17 @@ impl SlaveNode {
                                                 false
                                             }
                                         });
-                                    *latest_drop.lock() = snap;
-                                    drop_signal.notify_one();
+                                    let mut wait = drop_wait.lock();
+                                    if wait.stale > 0 {
+                                        // The late answer of a request that
+                                        // already timed out.
+                                        wait.stale -= 1;
+                                        log::debug!("Ignoring late DROP answer");
+                                    } else if let Some(w) = wait.waiting.take() {
+                                        let _ = w.send(snap);
+                                    } else {
+                                        log::warn!("Ignoring DROP answer nobody asked for");
+                                    }
                                 }
                                 RpcMessage::Pong => {
                                     log::debug!("Pong received");
@@ -255,21 +283,33 @@ impl SlaveNode {
         Ok(())
     }
 
+    /// Ask the host for its latest snapshot. Each request gets its own
+    /// answer: a late answer to an earlier, timed-out request is never
+    /// returned for this one.
     pub async fn request_drop(&self) -> anyhow::Result<Option<StateSnapshot>> {
+        let (answer_tx, answer_rx) = oneshot::channel();
         {
             let tx = self.outbound_tx.lock();
             let tx = tx
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("not connected"))?;
+            let mut wait = self.drop_wait.lock();
+            if wait.waiting.take().is_some() {
+                // An unanswered request is still out: its answer comes first.
+                wait.stale += 1;
+            }
+            wait.waiting = Some(answer_tx);
             tx.send(rpc::make_drop_request())?;
         }
 
-        // Wait for the drop response (with timeout)
-        tokio::select! {
-            _ = self.drop_signal.notified() => {
-                Ok(self.latest_drop.lock().take())
-            }
-            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+        match tokio::time::timeout(DROP_TIMEOUT, answer_rx).await {
+            Ok(Ok(snapshot)) => Ok(snapshot),
+            Ok(Err(_)) => Err(anyhow::anyhow!("connection closed before the DROP answer")),
+            Err(_) => {
+                let mut wait = self.drop_wait.lock();
+                if wait.waiting.take().is_some() {
+                    wait.stale += 1;
+                }
                 Err(anyhow::anyhow!("drop request timed out"))
             }
         }
@@ -282,5 +322,24 @@ impl SlaveNode {
             .ok_or_else(|| anyhow::anyhow!("not connected"))?;
         tx.send(rpc::make_ping())?;
         Ok(())
+    }
+}
+
+/// Next handshake message, bounded in time and size (a host that stalls
+/// cannot hang the reconnect loop).
+async fn next_handshake_message<S>(rx: &mut S) -> anyhow::Result<RpcMessage>
+where
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let msg = tokio::time::timeout(handshake::STEP_TIMEOUT, rx.next())
+        .await
+        .map_err(|_| anyhow::anyhow!("handshake timed out"))?
+        .ok_or_else(|| anyhow::anyhow!("connection closed during handshake"))??;
+    match msg {
+        Message::Text(txt) if txt.len() <= handshake::MAX_HANDSHAKE_MESSAGE => {
+            Ok(rpc::parse_message(&txt)?)
+        }
+        Message::Text(_) => Err(anyhow::anyhow!("handshake message too large")),
+        _ => Err(anyhow::anyhow!("unexpected message type during handshake")),
     }
 }

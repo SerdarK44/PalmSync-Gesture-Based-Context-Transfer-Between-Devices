@@ -27,11 +27,14 @@ uuid = { version = "1.6", features = ["v4", "serde"] }
 parking_lot = "0.12"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 futures-util = "0.3"
-url = ">=2.0, <2.5"
+url = "2.5.9"
 fern = "0.7"
 aes-gcm = "0.10"
 argon2 = "0.5"
 rand = "0.8"
+spake2 = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
 
 [profile.release]
 opt-level = 3

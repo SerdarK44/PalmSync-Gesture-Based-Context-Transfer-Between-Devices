@@ -360,9 +360,17 @@ public static class HealthCheck
             Detail = missing.Count == 0 ? "msvcp140 / vcruntime140 mevcut" : "Eksik: " + string.Join(", ", missing),
             Hint = missing.Count == 0 ? null : "Düzelt'e bas: Microsoft Visual C++ Redistributable indirilip kurulur (internet gerekir).",
             AdminFix = missing.Count == 0 ? null : new Elevation.Step("Visual C++ çalışma zamanı",
-                "  $f = Join-Path $env:TEMP 'vc_redist.x64.exe'\n" +
+                // Downloaded into a fresh folder this ELEVATED script owns
+                // (not the user's writable %TEMP%), and run only with a valid
+                // Microsoft signature.
+                "  $d = Join-Path $env:windir ('Temp\\palmsync-' + [guid]::NewGuid().ToString('N'))\n" +
+                "  New-Item -ItemType Directory -Path $d -Force | Out-Null\n" +
+                "  $f = Join-Path $d 'vc_redist.x64.exe'\n" +
                 "  Invoke-WebRequest 'https://aka.ms/vs/17/release/vc_redist.x64.exe' -OutFile $f -UseBasicParsing\n" +
+                "  $sig = Get-AuthenticodeSignature -LiteralPath $f\n" +
+                "  if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { Remove-Item -LiteralPath $d -Recurse -Force; throw 'vc_redist imzası geçersiz' }\n" +
                 "  $p = Start-Process $f '/install /quiet /norestart' -Wait -PassThru\n" +
+                "  Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue\n" +
                 "  if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010 -and $p.ExitCode -ne 1638) { throw \"vc_redist çıkış kodu $($p.ExitCode)\" }"),
         };
     }
@@ -663,8 +671,8 @@ public static class HealthCheck
             Detail = ok ? "PalmSync gelen bağlantı kuralı var" : "Kural yok — bu bilgisayar oturum açarsa diğeri bağlanamaz",
             Hint = ok ? null : "Düzelt'e bas (yönetici izni ister).",
             AdminFix = ok ? null : new Elevation.Step("Güvenlik duvarı izni",
-                $"  netsh advfirewall firewall add rule name=\"PalmSync\" dir=in action=allow program=\"{daemon}\" enable=yes profile=any | Out-Null\n" +
-                "  netsh advfirewall firewall add rule name=\"PalmSync (port)\" dir=in action=allow protocol=TCP localport=9001 profile=any | Out-Null"),
+                $"  netsh advfirewall firewall add rule name=\"PalmSync\" dir=in action=allow program=\"{daemon}\" enable=yes profile=any remoteip=localsubnet | Out-Null\n" +
+                "  netsh advfirewall firewall delete rule name=\"PalmSync (port)\" | Out-Null"),
         };
     }
 

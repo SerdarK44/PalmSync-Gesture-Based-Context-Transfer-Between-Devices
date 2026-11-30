@@ -4,13 +4,13 @@
 
 | Suite | Location | Count | Command |
 |---|---|---|---|
-| Shared unit (crypto, auth, validation incl. app/binary/screenshot fields, audit, config, messages) | `shared/src/*` | 37 | `cargo test -p palmsync-shared` |
-| Networking unit (handshake challenge-response, rpc, rate limiter) | `networking/src/*` | 10 | `cargo test -p palmsync-networking --lib` |
+| Shared unit (SPAKE2 handshake + per-connection keys, replay/reflection, auth, validation incl. network paths / URLs / app fields, audit, config, messages) | `shared/src/*` | 38 | `cargo test -p palmsync-shared` |
+| Networking unit (handshake messages, rpc, rate limiter) | `networking/src/*` | 8 | `cargo test -p palmsync-networking --lib` |
 | Integration (master/slave over real WS) | `networking/tests/integration_tests.rs` | 10 | `cargo test -p palmsync-networking --test integration_tests` |
-| Security (wire-level attacks, replay) | `networking/tests/security_tests.rs` | 8 | `cargo test -p palmsync-networking --test security_tests` |
-| Regression (pinned bugs) | `networking/tests/regression_tests.rs` | 11 | `cargo test -p palmsync-networking --test regression_tests` |
+| Security (wire-level attacks: message/handshake replay, fake host, wrong password, old protocol, silent/oversized handshake, network paths) | `networking/tests/security_tests.rs` | 14 | `cargo test -p palmsync-networking --test security_tests` |
+| Regression (pinned bugs) | `networking/tests/regression_tests.rs` | 12 | `cargo test -p palmsync-networking --test regression_tests` |
 | Load (manual) | `networking/tests/load_tests.rs` | 3 | `cargo test -p palmsync-networking --test load_tests -- --ignored --nocapture` |
-| Brain unit (app catalog + restore decisions, portable paths, title/command-line parsing, native command lines, shell helper, file-type handlers, local-file tabs, executor, JPEG, clipboard, log rotation, IPC) | `brain/src/*` | 39 | `cargo test -p palmsync-brain` |
+| Brain unit (app catalog + restore decisions, portable paths, title/command-line parsing, native command lines, shell helper, file-type handlers, local-file tabs, executor, JPEG, clipboard, log rotation, IPC, reconnect backoff, LAN discovery, launch/extension/network-path/file-name hardening) | `brain/src/*` | 51 | `cargo test -p palmsync-brain` |
 | C++ gesture FSM | `eye/tests/gesture_test.cpp` | 14 | `eye\build.ps1` (builds + runs all eye tests) |
 | C++ hand detector (face masking, hand lock-on) | `eye/tests/detector_test.cpp` | 11 | `eye\build.ps1` |
 | C++ detector backend selection/fallback | `eye/tests/backend_test.cpp` | 8 | `eye\build.ps1` |
@@ -19,7 +19,7 @@
 | C++ replay of real camera recordings (pose thresholds, no false GRAB when lowering the hand) | `eye/tests/replay_test.cpp` + `eye/tests/fixtures` | 2 | `eye\build.ps1` |
 | E2E binaries | `brain/src/bin/{e2e_test,eye_brain_e2e}.rs` | 2 | `cargo run --bin e2e_test` |
 
-**Toplam: 160 otomatik test + 3 load testi + 2 E2E senaryosu**
+**Toplam: 178 otomatik test + 3 load testi + 2 E2E senaryosu**
 
 ## Quick Commands
 

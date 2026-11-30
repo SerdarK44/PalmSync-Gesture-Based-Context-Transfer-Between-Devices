@@ -141,6 +141,31 @@
             </StackPanel>
         </DataTemplate>
 
+        <!-- One host in the nearby / saved lists: click = connect -->
+        <DataTemplate x:Key="HostRow">
+            <DockPanel Margin="0,0,0,6">
+                <Button DockPanel.Dock="Right" Content="✕" ToolTip="Bu bilgisayarı unut (şifre silinir)"
+                        Style="{StaticResource GhostButton}" Margin="4,0,0,0" VerticalAlignment="Center"
+                        Visibility="{Binding IsSaved, Converter={StaticResource BoolToVis}}"
+                        Command="{Binding DataContext.ForgetHostCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                        CommandParameter="{Binding}" />
+                <Button Style="{StaticResource SecondaryButton}" HorizontalContentAlignment="Stretch" Padding="12,8"
+                        Command="{Binding DataContext.ConnectHostCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                        CommandParameter="{Binding}">
+                    <DockPanel>
+                        <TextBlock DockPanel.Dock="Right" Text="Bağlan →" VerticalAlignment="Center"
+                                   FontWeight="SemiBold" Foreground="{DynamicResource Accent}" Margin="8,0,0,0" />
+                        <StackPanel>
+                            <TextBlock FontWeight="SemiBold" FontSize="14">
+                                <Run Text="🖥" /> <Run Text="{Binding Name, Mode=OneWay}" />
+                            </TextBlock>
+                            <TextBlock Text="{Binding Subtitle}" Style="{StaticResource Caption}" TextWrapping="Wrap" />
+                        </StackPanel>
+                    </DockPanel>
+                </Button>
+            </DockPanel>
+        </DataTemplate>
+
         <!-- Connection status line (dot + text) -->
         <DataTemplate x:Key="StatusRow">
             <Border Style="{StaticResource Card}" Padding="12,10" Margin="0,0,0,12">
@@ -228,6 +253,12 @@
                                Style="{StaticResource Body}" Foreground="{DynamicResource SecondaryText}"
                                TextAlignment="Center" Margin="0,4,0,18" />
 
+                    <!-- Saved hosts: one click, no code or password -->
+                    <StackPanel Visibility="{Binding HasSavedHosts, Converter={StaticResource BoolToVis}}" Margin="0,0,0,10">
+                        <TextBlock Text="Kayıtlı bilgisayarlar" Style="{StaticResource Title}" FontSize="13" Margin="0,0,0,6" />
+                        <ItemsControl ItemsSource="{Binding SavedHostItems}" ItemTemplate="{StaticResource HostRow}" />
+                    </StackPanel>
+
                     <Button Style="{StaticResource ActionButton}" Command="{Binding StartHostingCommand}"
                             MinHeight="64" Margin="0,0,0,10">
                         <StackPanel>
@@ -250,7 +281,7 @@
                             <TextBlock Text="Nasıl çalışır?" Style="{StaticResource Title}" FontSize="13" Margin="0,0,0,6" />
                             <TextBlock Style="{StaticResource Caption}" FontSize="12" LineHeight="20">
                                 <Run Text="1." FontWeight="Bold" /> <Run Text="Bir bilgisayarda Oturum başlat — kod ve şifre çıkar." /><LineBreak />
-                                <Run Text="2." FontWeight="Bold" /> <Run Text="Diğerinde Oturuma katıl ve kodu + şifreyi gir." /><LineBreak />
+                                <Run Text="2." FontWeight="Bold" /> <Run Text="Diğerinde Oturuma katıl, listeden bilgisayarı seç ve şifreyi bir kez gir." /><LineBreak />
                                 <Run Text="3." FontWeight="Bold" /> <Run Text="Birinde Yakala, diğerinde Geri yükle (ya da el hareketi)." />
                             </TextBlock>
                             <TextBlock Style="{StaticResource Caption}" Margin="0,8,0,0"
@@ -261,23 +292,49 @@
 
                 <!-- ============ CONNECT INPUT ============ -->
                 <StackPanel Visibility="{Binding IsConnectInput, Converter={StaticResource BoolToVis}}">
-                    <TextBlock Text="Diğer bilgisayarda görünen kodu ve şifreyi gir."
-                               Style="{StaticResource Body}" TextAlignment="Center" Margin="0,0,0,4" />
-                    <TextBlock Text="İki bilgisayar da aynı Wi-Fi / ağda olmalı."
-                               Style="{StaticResource Caption}" TextAlignment="Center" Margin="0,0,0,18" />
+                    <!-- Hosts found on this network -->
+                    <StackPanel Visibility="{Binding ShowCodeInput, Converter={StaticResource BoolToVis}}">
+                        <DockPanel Margin="0,0,0,6">
+                            <Button DockPanel.Dock="Right" Content="{Binding ScanText}" Command="{Binding ScanCommand}"
+                                    Style="{StaticResource GhostButton}" Padding="4,2" />
+                            <TextBlock Text="Bu ağdaki bilgisayarlar" Style="{StaticResource Title}" FontSize="13"
+                                       VerticalAlignment="Center" />
+                        </DockPanel>
+                        <TextBlock Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,0,0,8"
+                                   Visibility="{Binding NoNearbyHosts, Converter={StaticResource BoolToVis}}"
+                                   Text="Oturum açmış bir bilgisayar bulunamadı. Diğer bilgisayarda Oturum başlat'a bas, birkaç saniye içinde burada görünür — ya da aşağıya kodu gir." />
+                        <ItemsControl ItemsSource="{Binding NearbyHosts}" ItemTemplate="{StaticResource HostRow}" />
 
-                    <TextBlock Text="Kod" FontWeight="SemiBold" Margin="0,0,0,4" />
-                    <TextBox Text="{Binding InputCode, UpdateSourceTrigger=PropertyChanged}"
-                             Style="{StaticResource Input}" FontSize="18" FontFamily="Consolas"
-                             CharacterCasing="Upper" Margin="0,0,0,14" />
+                        <TextBlock Text="ya da kodla bağlan" Style="{StaticResource Caption}" TextAlignment="Center"
+                                   Margin="0,10,0,10" />
+                        <TextBlock Text="Kod" FontWeight="SemiBold" Margin="0,0,0,4" />
+                        <TextBox Text="{Binding InputCode, UpdateSourceTrigger=PropertyChanged}"
+                                 Style="{StaticResource Input}" FontSize="18" FontFamily="Consolas"
+                                 CharacterCasing="Upper" Margin="0,0,0,14" />
+                    </StackPanel>
 
-                    <TextBlock Text="Şifre" FontWeight="SemiBold" Margin="0,0,0,4" />
+                    <!-- A host picked from the list: only its password, once -->
+                    <Border Style="{StaticResource Card}" Margin="0,0,0,14"
+                            Visibility="{Binding HasSelectedHost, Converter={StaticResource BoolToVis}}">
+                        <StackPanel>
+                            <TextBlock Style="{StaticResource Title}" FontSize="14">
+                                <Run Text="🖥" /> <Run Text="{Binding SelectedHost.Name, Mode=OneWay}" />
+                            </TextBlock>
+                            <TextBlock Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,4,0,0"
+                                       Text="O bilgisayarın ekranındaki şifreyi gir. PalmSync bunu hatırlar; bir dahaki sefere tek tıkla bağlanırsın." />
+                        </StackPanel>
+                    </Border>
+
+                    <TextBlock Text="{Binding PasswordPrompt}" FontWeight="SemiBold" Margin="0,0,0,4" />
                     <TextBox Text="{Binding InputPassword, UpdateSourceTrigger=PropertyChanged}"
                              Style="{StaticResource Input}" FontSize="18" FontFamily="Consolas"
                              CharacterCasing="Upper" Margin="0,0,0,20" />
 
                     <Button Style="{StaticResource ActionButton}" Content="Bağlan" Command="{Binding JoinCommand}"
                             IsDefault="True" Margin="0,0,0,8" />
+                    <Button Content="Kodla bağlan" Command="{Binding ManualCodeCommand}" Style="{StaticResource GhostButton}"
+                            HorizontalAlignment="Center"
+                            Visibility="{Binding HasSelectedHost, Converter={StaticResource BoolToVis}}" />
                     <Button Content="← Geri" Command="{Binding BackCommand}" Style="{StaticResource GhostButton}"
                             HorizontalAlignment="Center" />
                 </StackPanel>
@@ -318,6 +375,13 @@
                             <TextBlock Style="{StaticResource Caption}" Margin="0,6,0,0">
                                 <Run Text="Bu bilgisayarın adresi:" /> <Run Text="{Binding HostIp, Mode=OneWay}" FontWeight="SemiBold" />
                             </TextBlock>
+                            <DockPanel Margin="0,6,0,0">
+                                <Button DockPanel.Dock="Right" Content="🔑 Yeni şifre" Command="{Binding RenewPasswordCommand}"
+                                        Style="{StaticResource GhostButton}" Padding="4,2" VerticalAlignment="Top"
+                                        ToolTip="Kayıtlı bilgisayarlar yeni şifreyi bir kez girmek zorunda kalır" />
+                                <TextBlock Style="{StaticResource Caption}" TextWrapping="Wrap"
+                                           Text="Aynı ağdaki bilgisayar seni listede görür, kod gerekmez. Şifre kalıcıdır: bir kez bağlanan bilgisayar sonra tek tıkla bağlanır." />
+                            </DockPanel>
                         </StackPanel>
                     </Border>
 

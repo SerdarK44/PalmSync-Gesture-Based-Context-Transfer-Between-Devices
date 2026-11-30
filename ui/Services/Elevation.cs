@@ -40,7 +40,30 @@ public static class Elevation
             sb.AppendLine("}");
         }
         // UTF-8 with BOM: Windows PowerShell 5.1 reads BOM-less scripts as ANSI.
-        await File.WriteAllTextAsync(script, sb.ToString(), new UTF8Encoding(true));
+        var bytes = new UTF8Encoding(true).GetPreamble().Concat(new UTF8Encoding(false).GetBytes(sb.ToString())).ToArray();
+        await File.WriteAllBytesAsync(script, bytes);
+
+        // The script sits in the user's (writable) temp folder and runs as
+        // administrator after the UAC prompt — which may stay open for a
+        // while. Keep it open without write/delete sharing until PowerShell
+        // has finished, and check it is still exactly what we wrote, so no
+        // other program can slip its own commands in.
+        FileStream? locked = null;
+        try
+        {
+            locked = new FileStream(script, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var onDisk = new byte[bytes.Length + 1];
+            var read = await locked.ReadAtLeastAsync(onDisk, onDisk.Length, throwOnEndOfStream: false);
+            if (read != bytes.Length || !onDisk.AsSpan(0, read).SequenceEqual(bytes))
+                throw new IOException("yönetici betiği yazıldıktan sonra değişti");
+        }
+        catch (Exception ex)
+        {
+            locked?.Dispose();
+            AppLog.Error("Yönetici düzeltmeleri hazırlanamadı", ex);
+            try { File.Delete(script); } catch { }
+            return steps.Select(s => new StepResult(s.Title, false, ex.Message)).ToList();
+        }
 
         try
         {
@@ -67,6 +90,7 @@ public static class Elevation
         }
         finally
         {
+            locked.Dispose();
             try { File.Delete(script); } catch { }
         }
 

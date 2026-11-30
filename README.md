@@ -92,12 +92,17 @@ Kamera olmadan da her şey butonlarla çalışır. Ayrıntılar ve sorun giderme
 
 ## Güvenlik ve gizlilik
 
-- **Şifreli bağlantı:** Bağlanma tekrar saldırısına dayanıklı bir
-  challenge-response el sıkışmasıyla yapılır. Sonrasında tüm trafik
-  **AES-256-GCM** ile uçtan uca şifrelidir. Hız sınırları ve kopan bağlantılar
+- **Şifreli bağlantı:** Bağlanma **SPAKE2** (parolayla kimlik doğrulamalı
+  anahtar değişimi) ile yapılır: ağı dinleyen biri şifreyi deneme-yanılmayla
+  çözemez, iki bilgisayar da şifreyi bildiğini birbirine kanıtlar (sahte bir
+  "ev sahibi"ne bağlanılmaz). Sonrasında tüm trafik her bağlantıya özel
+  anahtarlarla **AES-256-GCM** ile uçtan uca şifrelidir; kaydedilen bir mesaj
+  tekrar gönderilemez. Hız sınırları ve kopan bağlantılar
   için heartbeat vardır.
 - **Kod çalıştırılmaz:** Diğer bilgisayardan gelen bir program yolu asla
-  çalıştırılmaz; program her makinede yerel olarak aranır. Kabuklar, betik
+  çalıştırılmaz; program her makinede yerel olarak aranır ve bir dosya yalnızca
+  PalmSync'in tanıdığı ya da o bilgisayarda o dosya türü için kayıtlı bir
+  programa verilir. Ağ yolları (`\\sunucu\paylaşım`) hiç açılmaz. Kabuklar, betik
   yorumlayıcıları ve kurulum programları hiç başlatılmaz. `.bat`, `.ps1`, `.exe`
   gibi kod çalıştıran dosyalar yalnızca bir düzenleyicide metin olarak açılır.
   Hiçbir şey `cmd` üzerinden açılmaz.
@@ -159,7 +164,7 @@ Betik derler, imzalar, etiketler ve GitHub Release'i oluşturur.
 
 ## Testler
 
-160 otomatik test bulunuyor. Kapsadıkları:
+178 otomatik test bulunuyor. Kapsadıkları:
 
 - kripto ve tekrar saldırısı
 - gerçek WebSocket üzerinde master/slave entegrasyonu

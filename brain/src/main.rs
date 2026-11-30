@@ -4,6 +4,7 @@ mod apps;
 mod clipboard;
 mod context_capture;
 mod daemon;
+mod discovery;
 mod executor;
 mod ipc_listener;
 mod logging;

@@ -163,6 +163,7 @@ pub async fn run_master(config: Config) -> anyhow::Result<()> {
     let master = MasterNode::new(&config.bind_addr(), &config.password);
 
     let ipc = IpcListener::bind(config.ipc_port).await?;
+    crate::discovery::spawn_responder(config.master_port, config.node_id.clone());
     let master_for_ipc = master.clone();
     spawn_local_report_logger();
     let node_id = config.node_id.clone();
@@ -269,6 +270,7 @@ pub async fn run_slave(config: Config) -> anyhow::Result<()> {
     let master_addr = config.master_addr.clone();
     tokio::spawn(async move {
         let mut was_connected = false;
+        let mut failures: u32 = 0;
         loop {
             if !reconnect_slave.is_connected() {
                 match reconnect_slave.connect().await {
@@ -278,6 +280,7 @@ pub async fn run_slave(config: Config) -> anyhow::Result<()> {
                             notifications::notify_connected(&master_addr);
                         }
                         was_connected = true;
+                        failures = 0;
                     }
                     Err(e) => {
                         if was_connected {
@@ -286,10 +289,11 @@ pub async fn run_slave(config: Config) -> anyhow::Result<()> {
                             log::warn!("Connection failed: {} — retrying", e);
                         }
                         was_connected = false;
+                        failures = failures.saturating_add(1);
                     }
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            tokio::time::sleep(reconnect_delay(failures)).await;
         }
     });
 
@@ -337,6 +341,15 @@ pub async fn run_slave(config: Config) -> anyhow::Result<()> {
     }
 }
 
+/// 3 s while connected or after the first failure, then doubling up to 30 s.
+/// The master allows 10 connection attempts per minute per IP; retrying a
+/// wrong password every 3 s used to lock the joiner out even after the
+/// password was fixed.
+fn reconnect_delay(failures: u32) -> std::time::Duration {
+    let secs = 3u64 << failures.saturating_sub(1).min(4);
+    std::time::Duration::from_secs(secs.min(30))
+}
+
 async fn handle_grab_slave(slave: &SlaveNode, node_id: &str) {
     let started = std::time::Instant::now();
     match context_capture::capture_context(node_id) {
@@ -379,5 +392,18 @@ pub async fn run_idle(_config: Config) -> anyhow::Result<()> {
             log::info!("Role activated as slave, launching slave mode");
             return run_slave(new_cfg).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reconnect_delay;
+
+    #[test]
+    fn reconnect_backs_off_under_the_master_rate_limit() {
+        let secs: Vec<u64> = (0..8).map(|f| reconnect_delay(f).as_secs()).collect();
+        assert_eq!(secs, vec![3, 3, 6, 12, 24, 30, 30, 30]);
+        // Sustained failures must stay below 10 attempts per minute.
+        assert!(60 / reconnect_delay(u32::MAX).as_secs() < 10);
     }
 }

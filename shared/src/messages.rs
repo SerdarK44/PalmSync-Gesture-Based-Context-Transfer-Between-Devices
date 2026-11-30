@@ -6,24 +6,37 @@ pub enum NodeType {
     Slave,
 }
 
-/// Step 1 (slave → master): announce identity. Carries NO secret.
+/// Step 1 (slave -> master): identity and the joiner's SPAKE2 message.
+/// Nothing in it can be used to test password guesses offline.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HandshakeInit {
     pub node_id: String,
     pub node_type: NodeType,
     pub version: String,
+    /// Handshake protocol (`crypto::PROTOCOL_VERSION`); 0 = a version
+    /// before 1.1 that speaks the old, no longer accepted handshake.
+    #[serde(default)]
+    pub protocol: u32,
+    /// SPAKE2 message, hex.
+    #[serde(default)]
+    pub pake: String,
 }
 
-/// Step 2 (master → slave): fresh per-connection random nonce.
+/// Step 2 (master -> slave): the host's SPAKE2 message and its key
+/// confirmation, so the joiner can check the host knows the password.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HandshakeChallenge {
+    /// Unused since protocol 2 (old hosts send their nonce here).
+    #[serde(default)]
     pub nonce: String,
     pub master_node_id: String,
+    #[serde(default)]
+    pub pake: String,
+    #[serde(default)]
+    pub confirm: String,
 }
 
-/// Step 3 (slave → master): proof = SHA-256(password_hash : nonce).
-/// A captured proof is useless on the next connection (new nonce),
-/// which closes the replay hole of the old static-hash handshake.
+/// Step 3 (slave -> master): the joiner's key confirmation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HandshakeProof {
     pub node_id: String,
